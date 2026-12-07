@@ -3,11 +3,14 @@
 
 use crate::document::Document;
 use crate::settings::{self, AppSettings, Appearance};
+use crate::vim::{self, Command, Mode, Vim};
 use ez_calc_engine::{LineKind, Sheet};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Editor, EditorState, InputEvent};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, Redo, Undo};
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, WindowExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -35,6 +38,11 @@ pub struct Pad {
     document: Rc<Document>,
     pending_save: Option<Task<()>>,
     line_numbers: bool,
+    vim_enabled: bool,
+    vim: Vim,
+    /// The editor selection last set for a visual mode; if the editor's
+    /// selection differs (mouse), visual mode is abandoned.
+    vim_selection: Option<Range<usize>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -67,6 +75,14 @@ impl Pad {
             }),
         ];
 
+        // Vim keys are taken before key bindings and text input, so Normal
+        // mode letters never reach the editor.
+        let mut subscriptions = subscriptions;
+        let this = cx.entity().downgrade();
+        subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
+            this.update(cx, |pad, cx| pad.vim_keystroke(&event.keystroke, window, cx)).ok();
+        }));
+
         let mut pad = Self {
             editor,
             sheet: Sheet::default(),
@@ -74,8 +90,12 @@ impl Pad {
             document: Rc::new(document),
             pending_save: None,
             line_numbers,
+            vim_enabled: false,
+            vim: Vim::new(),
+            vim_selection: None,
             _subscriptions: subscriptions,
         };
+        pad.sync_vim_setting(window, cx);
         pad.recalculate(cx);
         pad
     }
@@ -116,6 +136,100 @@ impl Pad {
         let text = self.editor.read(cx).value();
         if let Err(e) = self.document.save(&text) {
             eprintln!("ez-calc: failed to save {}: {e}", self.document.path().display());
+        }
+    }
+
+    /// Follow the `vim_mode` setting: entering vim starts in Normal mode.
+    fn sync_vim_setting(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let enabled = AppSettings::get(cx).vim_mode;
+        if enabled == self.vim_enabled {
+            return;
+        }
+        self.vim_enabled = enabled;
+        self.vim = Vim::new();
+        self.vim_selection = None;
+        if enabled {
+            self.editor.update(cx, |state, cx| {
+                let p = vim::text::clamp_normal(&state.value(), state.cursor());
+                state.set_selected_range(p..p, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Feed a keystroke to vim when it's on and the editor has focus.
+    fn vim_keystroke(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.vim_enabled {
+            return;
+        }
+        let state = self.editor.read(cx);
+        let focus = state.focus_handle(cx);
+        if !focus.is_focused(window) || state.is_composing() {
+            return;
+        }
+        let Some(key) = vim::decode_key(keystroke) else {
+            return;
+        };
+        let (text, selection, cursor) = (state.value(), state.selected_range(), state.cursor());
+
+        // The mouse may have moved the caret/selection behind our back.
+        if self.vim.mode().is_visual() && self.vim_selection.as_ref() != Some(&selection) {
+            self.vim.reset();
+        }
+        let caret = if self.vim.mode() == Mode::Normal && !selection.is_empty() { selection.start } else { cursor };
+
+        let out = self.vim.handle(key, &text, caret);
+        if !out.consumed {
+            return;
+        }
+        cx.stop_propagation();
+
+        self.editor.update(cx, |state, cx| {
+            if let Some(edit) = out.edit {
+                state.set_selected_range(edit.range, cx);
+                state.replace(edit.text, window, cx);
+            }
+            state.set_selected_range_with_direction(out.selection.clone(), out.reversed, cx);
+        });
+        self.vim_selection = self.vim.mode().is_visual().then(|| self.editor.read(cx).selected_range());
+
+        if let Some(command) = out.command {
+            self.vim_command(command, &focus, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn vim_command(&mut self, command: Command, focus: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        match command {
+            Command::Undo(n) | Command::Redo(n) => {
+                for _ in 0..n {
+                    if matches!(command, Command::Undo(_)) {
+                        focus.dispatch_action(&Undo, window, cx);
+                    } else {
+                        focus.dispatch_action(&Redo, window, cx);
+                    }
+                }
+                // Land on the start of the change, as a Normal-mode caret.
+                self.editor.update(cx, |state, cx| {
+                    let p = vim::text::clamp_normal(&state.value(), state.selected_range().start);
+                    state.set_selected_range(p..p, cx);
+                });
+            }
+            Command::Search => self.editor.update(cx, |state, cx| state.open_search(false, cx)),
+            Command::SearchNext(n) | Command::SearchPrev(n) => self.editor.update(cx, |state, cx| {
+                let mut found = None;
+                for _ in 0..n {
+                    found = if matches!(command, Command::SearchNext(_)) {
+                        state.next_search_match(cx)
+                    } else {
+                        state.previous_search_match(cx)
+                    };
+                }
+                if let Some(range) = found {
+                    let p = vim::text::clamp_normal(&state.value(), range.start);
+                    state.set_selected_range(p..p, cx);
+                }
+            }),
         }
     }
 
@@ -194,6 +308,56 @@ impl Pad {
         .absolute()
         .inset_0()
     }
+
+    /// Vim's block cursor (Normal/Visual): the char under the caret drawn
+    /// inverted. Insert mode keeps the editor's own caret.
+    fn vim_cursor_overlay(&self, font: Font, font_size: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
+        let editor = self.editor.clone();
+        // Normal mode follows the editor caret live; visual mode has its own head.
+        let head = match self.vim.mode() {
+            _ if !self.vim_enabled => None,
+            Mode::Insert => None,
+            Mode::Normal => Some(None),
+            Mode::Visual | Mode::VisualLine => Some(self.vim.visual_head()),
+        };
+        let theme = cx.theme();
+        let (block_bg, block_fg) = (theme.caret, theme.background);
+
+        canvas(
+            |_, _, _| {},
+            move |bounds, (), window, cx| {
+                let Some(head) = head else { return };
+                let state = editor.read(cx);
+                let focused = state.focus_handle(cx).is_focused(window);
+                let text = state.value();
+                let offset = vim::text::floor_boundary(&text, head.unwrap_or_else(|| state.cursor()));
+                let Some(at) = state.range_to_bounds(&(offset..offset)) else { return };
+                let ch = vim::text::char_at(&text, offset).filter(|c| !c.is_whitespace());
+                let label: SharedString = ch.map_or(" ".into(), |c| c.to_string().into());
+                let run = TextRun {
+                    len: label.len(),
+                    font: font.clone(),
+                    color: block_fg,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window.text_system().shape_line(label, font_size, &[run], None);
+                let width = shaped.width.max(px(2.));
+                let block = Bounds::new(at.origin, size(width, at.size.height));
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    if focused {
+                        window.paint_quad(fill(block, block_bg));
+                        shaped.paint(at.origin, at.size.height, TextAlign::Left, None, window, cx).ok();
+                    } else {
+                        window.paint_quad(outline(block, block_bg, BorderStyle::Solid));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
 }
 
 impl Render for Pad {
@@ -203,12 +367,19 @@ impl Render for Pad {
             self.line_numbers = settings.line_numbers;
             self.editor.update(cx, |state, cx| state.set_line_number(settings.line_numbers, window, cx));
         }
+        self.sync_vim_setting(window, cx);
 
         let font_family = settings.font_family(cx);
         let font_size = px(settings.font_size);
         let font = Font { family: font_family.clone(), ..Default::default() };
         let theme = cx.theme();
         let (bg, border, muted) = (theme.background, theme.border, theme.muted_foreground);
+        let mono = theme.mono_font_family.clone();
+        let mode_color = match self.vim.mode() {
+            Mode::Normal => theme.primary,
+            Mode::Insert => theme.success,
+            Mode::Visual | Mode::VisualLine => theme.warning,
+        };
 
         div()
             .id("pad")
@@ -230,14 +401,14 @@ impl Render for Pad {
                             .text_size(font_size)
                             .h_full(),
                     )
-                    .child(self.pill_overlay(font, font_size, cx)),
+                    .child(self.pill_overlay(font.clone(), font_size, cx))
+                    .child(self.vim_cursor_overlay(font, font_size, cx)),
             )
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_end()
                     .gap_2()
                     .px_2()
                     .h(px(28.))
@@ -245,6 +416,19 @@ impl Render for Pad {
                     .border_color(border)
                     .text_xs()
                     .text_color(muted)
+                    .when(self.vim_enabled, |footer| {
+                        footer
+                            .child(
+                                div()
+                                    .id("vim-mode")
+                                    .font_family(mono.clone())
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(mode_color)
+                                    .child(self.vim.mode().label()),
+                            )
+                            .child(div().font_family(mono).child(self.vim.pending()))
+                    })
+                    .child(div().flex_1())
                     .child("click a result to copy")
                     .child(
                         Button::new("open-settings")
@@ -255,5 +439,107 @@ impl Render for Pad {
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx)),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Drive real keystrokes through the Pad window: GPUI's dispatch runs the
+    //! keystroke interceptor, the editor's bindings and its text input.
+    use super::{AppSettings, Document, Mode, Pad};
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle, px, size};
+
+    fn open(cx: &mut TestAppContext, name: &str, text: &str) -> (WindowHandle<gpui_kit::base::Root>, Entity<Pad>) {
+        let path = std::env::temp_dir().join(format!("ez-calc-vim-test-{}-{name}.calc", std::process::id()));
+        std::fs::write(&path, text).unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(AppSettings { vim_mode: true, ..Default::default() });
+        });
+        let mut pad = None;
+        let window = cx.open_window(size(px(800.), px(480.)), |window, cx| {
+            let view = cx.new(|cx| Pad::new(Document::at(path), window, cx));
+            pad = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        (window, pad.unwrap())
+    }
+
+    /// Type `keys` (`<esc>`, `<cr>`, `<C-r>` and `<bs>` as named keys).
+    fn feed(cx: &mut TestAppContext, window: WindowHandle<gpui_kit::base::Root>, keys: &str) {
+        cx.update_window(window.into(), |_, window, cx| {
+            let mut rest = keys;
+            while let Some(c) = rest.chars().next() {
+                if c == '<' && let Some(end) = rest.find('>') {
+                    let key = match &rest[1..end] {
+                        "esc" => "escape",
+                        "cr" => "enter",
+                        "bs" => "backspace",
+                        "C-r" => "ctrl-r",
+                        other => panic!("unknown key {other}"),
+                    };
+                    window.press(key, cx);
+                    rest = &rest[end + 1..];
+                } else {
+                    window.input(&c.to_string(), cx);
+                    rest = &rest[c.len_utf8()..];
+                }
+            }
+        })
+        .unwrap();
+    }
+
+    fn state(cx: &mut TestAppContext, pad: &Entity<Pad>) -> (String, usize, Mode) {
+        cx.update(|cx| {
+            let pad = pad.read(cx);
+            let editor = pad.editor.read(cx);
+            (editor.value().to_string(), editor.cursor(), pad.vim.mode())
+        })
+    }
+
+    #[gpui_kit::test]
+    fn normal_mode_keys_edit_through_the_editor(cx: &mut TestAppContext) {
+        let (window, pad) = open(cx, "normal", "€10 × 3\nrent = 5\nsum");
+        assert_eq!(state(cx, &pad).2, Mode::Normal);
+
+        // Normal-mode letters never reach the text.
+        feed(cx, window, "jw");
+        assert_eq!(state(cx, &pad), ("€10 × 3\nrent = 5\nsum".into(), 16, Mode::Normal));
+
+        // Operator + motion, then undo / redo through the editor's history.
+        feed(cx, window, "dw");
+        assert_eq!(state(cx, &pad).0, "€10 × 3\nrent 5\nsum");
+        feed(cx, window, "u");
+        assert_eq!(state(cx, &pad).0, "€10 × 3\nrent = 5\nsum");
+        feed(cx, window, "<C-r>");
+        assert_eq!(state(cx, &pad).0, "€10 × 3\nrent 5\nsum");
+
+        // Insert mode types text; Esc returns to Normal.
+        feed(cx, window, "A + 1<esc>");
+        assert_eq!(state(cx, &pad), ("€10 × 3\nrent 5 + 1\nsum".into(), 20, Mode::Normal));
+
+        // Linewise yank/paste and `o` with Enter typed in Insert mode.
+        feed(cx, window, "yyGp");
+        assert_eq!(state(cx, &pad).0, "€10 × 3\nrent 5 + 1\nsum\nrent 5 + 1");
+        feed(cx, window, "ggox<cr>y<esc>");
+        assert_eq!(state(cx, &pad).0, "€10 × 3\nx\ny\nrent 5 + 1\nsum\nrent 5 + 1");
+
+        // Visual mode selects through the editor; `d` deletes it.
+        feed(cx, window, "ggvlld");
+        assert_eq!(state(cx, &pad).0, " × 3\nx\ny\nrent 5 + 1\nsum\nrent 5 + 1");
+
+        // Enter in Normal mode moves instead of inserting a newline.
+        feed(cx, window, "<cr><bs>");
+        assert_eq!(state(cx, &pad).0, " × 3\nx\ny\nrent 5 + 1\nsum\nrent 5 + 1");
+    }
+
+    #[gpui_kit::test]
+    fn disabling_vim_restores_plain_editing(cx: &mut TestAppContext) {
+        let (window, pad) = open(cx, "disable", "ab");
+        cx.update(|cx| cx.global_mut::<AppSettings>().vim_mode = false);
+        cx.update_window(window.into(), |_, window, _| window.refresh()).unwrap();
+        feed(cx, window, "x");
+        assert_eq!(state(cx, &pad).0, "xab");
     }
 }
