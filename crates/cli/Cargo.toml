@@ -1,0 +1,8 @@
+[package]
+name = "ez-calc-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ez-calc-engine.workspace = true
