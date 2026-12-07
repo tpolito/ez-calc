@@ -8,6 +8,7 @@ use ez_calc_engine::reference::{Item, SECTIONS};
 use ez_calc_engine::{Sheet, TokenKind};
 use gpui_kit::component::dialog::DialogId;
 use gpui_kit::component::{ActiveTheme as _, Theme, WindowExt as _};
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::ops::Range;
@@ -113,6 +114,8 @@ fn content(lines: &Lines, cx: &App) -> impl IntoElement {
 
     let sections = SECTIONS.iter().zip(lines.iter()).enumerate().map(|(i, (section, lines))| {
         div()
+            .id(("reference-section", i))
+            .test_support()
             .flex()
             .flex_col()
             .gap_1()

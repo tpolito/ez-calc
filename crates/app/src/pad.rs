@@ -615,6 +615,37 @@ mod tests {
         assert_eq!(state(cx, &pad).0, "b");
     }
 
+    /// The reference always opens at the top, even after being scrolled,
+    /// closed and reopened in the same session.
+    #[gpui_kit::test]
+    fn the_reference_dialog_reopens_scrolled_to_the_top(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        let (window, _pad) = open(cx, "scroll", "1");
+        let first = ("reference-section", 0usize);
+        let top = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.find(first).bounds().origin.y
+            })
+            .unwrap()
+        };
+        press(cx, window, "f1");
+        let opened_at = top(cx);
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.scroll(first, gpui_kit::ScrollDelta::Lines(gpui_kit::point(0., -40.)), cx)
+        })
+        .unwrap();
+        settle(cx, window);
+        assert!(top(cx) < opened_at - px(100.), "the body scrolls");
+
+        press(cx, window, "f1");
+        assert!(!reference_open(cx));
+        press(cx, window, "f1");
+        assert!(reference_open(cx));
+        assert_eq!(top(cx), opened_at);
+    }
+
     /// Repeated requests (the `?` button, F1) toggle a single dialog, and the
     /// reference doesn't open over Settings.
     #[gpui_kit::test]
