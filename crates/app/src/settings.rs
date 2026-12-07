@@ -42,11 +42,13 @@ pub struct AppSettings {
     pub font_family: Option<String>,
     pub font_size: f32,
     pub line_numbers: bool,
+    /// Vim keybindings in the editor (Normal/Insert/Visual modes).
+    pub vim_mode: bool,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
-        Self { appearance: Appearance::System, font_family: None, font_size: 15.0, line_numbers: true }
+        Self { appearance: Appearance::System, font_family: None, font_size: 15.0, line_numbers: true, vim_mode: false }
     }
 }
 
@@ -147,6 +149,15 @@ pub fn settings_panel(cx: &App) -> Settings {
                 )
                 .default_value(true),
             ),
+            SettingItem::new(
+                "Vim mode",
+                SettingField::switch(
+                    |cx: &App| AppSettings::get(cx).vim_mode,
+                    |val: bool, cx: &mut App| AppSettings::update(cx, |s| s.vim_mode = val),
+                )
+                .default_value(false),
+            )
+            .description("Vim keybindings: Normal, Insert and Visual modes."),
             SettingItem::new(
                 "Font family",
                 SettingField::scrollable_dropdown(
