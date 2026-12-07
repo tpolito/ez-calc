@@ -26,9 +26,10 @@ Needs a recent stable [Rust](https://rustup.rs).
 **macOS**
 
 ```sh
-cargo build --release -p ez-calc
-./target/release/ez-calc
+./scripts/install-macos.sh  # ez-calc.app into ~/Applications, ez-calc-cli into ~/.local/bin
 ```
+
+Override locations with `APP_DIR=/Applications` and/or `PREFIX=/usr/local`.
 
 ## Layout
 
