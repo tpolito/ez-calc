@@ -1,19 +1,24 @@
+mod assets;
 mod document;
 mod highlight;
-mod vim;
 mod pad;
+mod reference;
 mod settings;
+mod vim;
 
 use document::Document;
 use gpui_kit::*;
 use pad::{OpenSettings, Pad};
+use std::cell::Cell;
+use std::rc::Rc;
 
 actions!(ez_calc, [Quit]);
 
 fn main() {
-    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(|cx| {
+    gpui_kit::application().with_assets(assets::AppAssets).run(|cx| {
         gpui_kit::init(cx);
         settings::init(cx);
+        reference::init(cx);
 
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
@@ -22,9 +27,16 @@ fn main() {
             KeyBinding::new("ctrl-,", OpenSettings, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
+
+        // The pad is the app: closing it quits (taking the reference window
+        // with it); closing the reference window alone does not.
+        let main_window: Rc<Cell<Option<WindowId>>> = Rc::default();
+        cx.on_window_closed({
+            let main_window = main_window.clone();
+            move |cx, closed| {
+                if main_window.get() == Some(closed) || cx.windows().is_empty() {
+                    cx.quit();
+                }
             }
         })
         .detach();
@@ -38,7 +50,8 @@ fn main() {
             ..Default::default()
         };
 
-        gpui_kit::open_window(options, cx, |window, cx| {
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            main_window.set(Some(window.window_handle().window_id()));
             // With "System" appearance, prefer the window's view of it (more reliable on Linux).
             settings::apply_appearance(Some(window), cx);
             let pad = cx.new(|cx| Pad::new(Document::scratch(), window, cx));

@@ -57,7 +57,7 @@ impl Palette {
         }
     }
 
-    fn style(&self, kind: TokenKind) -> HighlightStyle {
+    pub fn style(&self, kind: TokenKind) -> HighlightStyle {
         match kind {
             TokenKind::Number => self.number,
             TokenKind::Currency => self.currency,

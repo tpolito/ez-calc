@@ -3,6 +3,7 @@
 
 use crate::document::Document;
 use crate::highlight::{self, Palette};
+use crate::reference::OpenReference;
 use crate::settings::{self, AppSettings, Appearance};
 use crate::vim::{self, Command, Mode, Vim};
 use ez_calc_engine::{LineKind, Sheet};
@@ -449,6 +450,14 @@ impl Render for Pad {
                             .icon(IconName::Settings)
                             .tooltip("Settings (Ctrl+,)")
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx)),
+                    )
+                    .child(
+                        Button::new("open-reference")
+                            .ghost()
+                            .xsmall()
+                            .icon(gpui_kit::assets::IconName::CircleQuestionMark)
+                            .tooltip("Reference (F1)")
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenReference), cx)),
                     ),
             )
     }
@@ -544,6 +553,21 @@ mod tests {
         // Enter in Normal mode moves instead of inserting a newline.
         feed(cx, window, "<cr><bs>");
         assert_eq!(state(cx, &pad).0, " × 3\nx\ny\nrent 5 + 1\nsum\nrent 5 + 1");
+    }
+
+    /// F1 isn't a vim key: in Normal mode it still reaches the app's binding.
+    #[gpui_kit::test]
+    fn f1_opens_the_reference_in_vim_normal_mode(cx: &mut TestAppContext) {
+        let (window, pad) = open(cx, "f1", "1 + 1");
+        let opened = std::rc::Rc::new(std::cell::Cell::new(0));
+        cx.update(|cx| {
+            cx.bind_keys([gpui_kit::KeyBinding::new("f1", crate::reference::OpenReference, None)]);
+            let opened = opened.clone();
+            cx.on_action(move |_: &crate::reference::OpenReference, _| opened.set(opened.get() + 1));
+        });
+        cx.update_window(window.into(), |_, window, cx| window.press("f1", cx)).unwrap();
+        assert_eq!(opened.get(), 1);
+        assert_eq!(state(cx, &pad), ("1 + 1".into(), 0, Mode::Normal));
     }
 
     #[gpui_kit::test]
