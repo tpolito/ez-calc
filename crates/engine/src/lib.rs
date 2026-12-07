@@ -5,6 +5,7 @@
 
 pub mod currency;
 pub mod format;
+pub mod reference;
 pub mod highlight;
 pub mod rewrite;
 pub mod sheet;
