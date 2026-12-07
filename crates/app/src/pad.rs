@@ -2,6 +2,7 @@
 //! just after the text of each line.
 
 use crate::document::Document;
+use crate::highlight::{self, Palette};
 use crate::settings::{self, AppSettings, Appearance};
 use crate::vim::{self, Command, Mode, Vim};
 use ez_calc_engine::{LineKind, Sheet};
@@ -11,6 +12,7 @@ use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, WindowExt as
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::ops::Range;
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -33,7 +35,8 @@ struct Pill {
 
 pub struct Pad {
     editor: Entity<EditorState>,
-    sheet: Sheet,
+    /// The evaluated sheet and syntax palette, shared with the editor's highlighter.
+    highlight: highlight::Shared,
     pills: Rc<Vec<Pill>>,
     document: Rc<Document>,
     pending_save: Option<Task<()>>,
@@ -58,7 +61,14 @@ impl Pad {
                 .placeholder("Type a calculation… e.g. $10 for lunch + 15% tip")
                 .default_value(text)
         });
-        editor.update(cx, |state, cx| state.focus(window, cx));
+        let highlight = highlight::Shared {
+            sheet: Rc::new(RefCell::new(Sheet::default())),
+            palette: Rc::new(RefCell::new(Palette::from_theme(cx.theme()))),
+        };
+        editor.update(cx, |state, cx| {
+            state.set_highlighter_factory(highlight.factory(), cx);
+            state.focus(window, cx);
+        });
 
         let subscriptions = vec![
             cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
@@ -85,7 +95,7 @@ impl Pad {
 
         let mut pad = Self {
             editor,
-            sheet: Sheet::default(),
+            highlight,
             pills: Rc::default(),
             document: Rc::new(document),
             pending_save: None,
@@ -102,7 +112,7 @@ impl Pad {
 
     fn recalculate(&mut self, cx: &mut Context<Self>) {
         let text = self.editor.read(cx).value();
-        let outputs = self.sheet.evaluate(&text);
+        let outputs = self.highlight.sheet.borrow_mut().evaluate(&text);
 
         let mut pills = Vec::new();
         let mut line_start = 0;
@@ -373,6 +383,8 @@ impl Render for Pad {
         let font_size = px(settings.font_size);
         let font = Font { family: font_family.clone(), ..Default::default() };
         let theme = cx.theme();
+        // Follow theme changes; the editor's highlighter reads this while painting.
+        *self.highlight.palette.borrow_mut() = Palette::from_theme(theme);
         let (bg, border, muted) = (theme.background, theme.border, theme.muted_foreground);
         let mono = theme.mono_font_family.clone();
         let mode_color = match self.vim.mode() {

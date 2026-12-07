@@ -5,9 +5,11 @@
 
 pub mod currency;
 pub mod format;
+pub mod highlight;
 pub mod rewrite;
 pub mod sheet;
 
 pub use currency::Rates;
 pub use format::FormatOptions;
+pub use highlight::{Token, TokenKind, highlight_line};
 pub use sheet::{LineKind, LineOutput, Sheet};

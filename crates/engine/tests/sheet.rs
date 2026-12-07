@@ -218,3 +218,43 @@ fn invalidate_resets_everything() {
     let out = sheet.evaluate("a + 1");
     assert_eq!(out, test_sheet().evaluate("a + 1"));
 }
+
+/// `(text, kind)` tokens of every line after evaluating `doc`.
+fn highlights(doc: &str) -> Vec<Vec<(String, ez_calc_engine::TokenKind)>> {
+    let mut sheet = Sheet::default();
+    sheet.evaluate(doc);
+    doc.split('\n')
+        .enumerate()
+        .map(|(i, line)| {
+            sheet.highlight_line(i, line).into_iter().map(|t| (line[t.range].to_string(), t.kind)).collect()
+        })
+        .collect()
+}
+
+#[test]
+fn highlight_uses_evaluation() {
+    use ez_calc_engine::TokenKind::*;
+    let doc = "b in hours\nb = 120,000 milliseconds in min\nb in hours\n$10 for lunch + 15% tip\nhello (world)";
+    let hl = highlights(doc);
+    let s = |v: &[(&str, ez_calc_engine::TokenKind)]| v.iter().map(|(a, k)| (a.to_string(), *k)).collect::<Vec<_>>();
+    // `b` is only a variable from the line assigning it on.
+    assert_eq!(hl[0], Vec::new());
+    assert_eq!(hl[2], s(&[("b", Variable), ("in", Keyword), ("hours", Unit)]));
+    assert_eq!(hl[1][0], ("b".to_string(), Variable));
+    // Words fend dropped as prose stay uncoloured.
+    assert_eq!(
+        hl[3],
+        s(&[("$", Currency), ("10", Number), ("+", Operator), ("15", Number), ("%", Operator)])
+    );
+    // Evaluated as prose despite the parentheses.
+    assert_eq!(hl[4], Vec::new());
+}
+
+#[test]
+fn highlight_falls_back_for_unevaluated_text() {
+    let mut sheet = Sheet::default();
+    sheet.evaluate("x = 2");
+    let kinds: Vec<_> = sheet.highlight_line(1, "x * 3").into_iter().map(|t| t.kind).collect();
+    use ez_calc_engine::TokenKind::*;
+    assert_eq!(kinds, [Variable, Operator, Number]);
+}

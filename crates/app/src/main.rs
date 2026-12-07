@@ -1,4 +1,5 @@
 mod document;
+mod highlight;
 mod vim;
 mod pad;
 mod settings;

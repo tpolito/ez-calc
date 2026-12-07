@@ -9,6 +9,7 @@
 
 use crate::currency::Rates;
 use crate::format::{FormatOptions, format_result};
+use crate::highlight::{Hints, Token, tokenize};
 use crate::rewrite::{Refs, rewrite, uses_sum};
 use regex::Regex;
 use std::collections::HashMap;
@@ -53,6 +54,8 @@ struct Entry {
     assigned: Option<String>,
     /// Whether this value counts towards `sum`/`total` of its block.
     in_block: bool,
+    /// Words dropped as unknown to fend before the last evaluation attempt.
+    dropped: Vec<String>,
 }
 
 /// The fend context after the first `lines` lines were evaluated.
@@ -83,6 +86,8 @@ pub struct Sheet {
     /// Context after all `entries` (absent after `invalidate`).
     live: Option<fend_core::Context>,
     vars: HashMap<String, usize>,
+    /// Successfully assigned variable names with the first line assigning them.
+    first_assign: HashMap<String, usize>,
     pub format: FormatOptions,
     /// Per-line evaluation budget.
     pub line_timeout: Duration,
@@ -90,7 +95,7 @@ pub struct Sheet {
 
 macro_rules! re {
     ($name:ident, $pat:expr) => {
-        static $name: LazyLock<Regex> = LazyLock::new(|| Regex::new($pat).unwrap());
+        pub(crate) static $name: LazyLock<Regex> = LazyLock::new(|| Regex::new($pat).unwrap());
     };
 }
 re!(LABEL, r"^[A-Za-z][A-Za-z0-9 _'&/()-]*:\s*(.+)$");
@@ -119,6 +124,7 @@ impl Sheet {
             checkpoints: Vec::new(),
             live: None,
             vars: HashMap::new(),
+            first_assign: HashMap::new(),
             format: FormatOptions::default(),
             line_timeout: Duration::from_millis(50),
         }
@@ -130,6 +136,7 @@ impl Sheet {
         self.checkpoints.clear();
         self.live = None;
         self.vars.clear();
+        self.first_assign.clear();
     }
 
     /// Evaluate the whole document, reusing cached work for unchanged leading lines.
@@ -175,6 +182,12 @@ impl Sheet {
             }
             self.vars = cur.vars;
             self.live = Some(cur.ctx);
+            self.first_assign.clear();
+            for (i, e) in self.entries.iter().enumerate() {
+                if let Some(name) = &e.assigned {
+                    self.first_assign.entry(name.clone()).or_insert(i);
+                }
+            }
         }
         self.entries.iter().map(|e| e.out.clone()).collect()
     }
@@ -217,19 +230,27 @@ impl Sheet {
 
     /// Evaluate line `idx`; `self.entries` holds exactly the lines before it.
     fn eval_line(&self, idx: usize, raw: &str, cur: &mut Cursor) -> Entry {
-        let entry = |out| Entry { src: raw.to_string(), out, program: None, assigned: None, in_block: false };
+        let mut dropped_words = Vec::new();
+        let entry = |out, dropped| Entry {
+            src: raw.to_string(),
+            out,
+            program: None,
+            assigned: None,
+            in_block: false,
+            dropped,
+        };
 
         let line = strip_comment(raw).trim();
         if line.is_empty() {
             if raw.trim().is_empty() {
                 cur.block.clear();
-                return entry(LineOutput::of(LineKind::Blank));
+                return entry(LineOutput::of(LineKind::Blank), Vec::new());
             }
-            return entry(LineOutput::of(LineKind::Comment));
+            return entry(LineOutput::of(LineKind::Comment), Vec::new());
         }
         if line.starts_with('#') {
             cur.block.clear();
-            return entry(LineOutput::of(LineKind::Header));
+            return entry(LineOutput::of(LineKind::Header), Vec::new());
         }
 
         let line = LABEL.captures(line).map_or(line, |c| c.get(1).unwrap().as_str()).trim();
@@ -238,8 +259,8 @@ impl Sheet {
             None => (None, line.to_string()),
         };
 
-        if !looks_computable(&expr, assign.is_some(), &cur.vars) {
-            return entry(LineOutput::of(LineKind::Text));
+        if !looks_computable(&expr, assign.is_some(), &|w| cur.vars.contains_key(w)) {
+            return entry(LineOutput::of(LineKind::Text), Vec::new());
         }
 
         let var = line_var(idx);
@@ -303,19 +324,20 @@ impl Sheet {
                         program: Some(program),
                         assigned: assign,
                         in_block: !summing,
+                        dropped: dropped_words,
                     };
                 }
-                Ok(_) => return entry(LineOutput::of(LineKind::Text)),
+                Ok(_) => return entry(LineOutput::of(LineKind::Text), dropped_words),
                 Err(e) => {
                     // Drop words fend doesn't know ("for", "lunch", ...) and retry.
-                    let dropped = UNKNOWN_IDENT
-                        .captures(&e)
-                        .map(|c| c[1].to_string())
-                        .filter(|w| !w.starts_with("_l"))
-                        .and_then(|w| drop_word(&expr, &w));
+                    let word = UNKNOWN_IDENT.captures(&e).map(|c| c[1].to_string()).filter(|w| !w.starts_with("_l"));
+                    let dropped = word.as_deref().and_then(|w| drop_word(&expr, w));
                     last_err = e;
                     match dropped {
-                        Some(next) if next.chars().any(|c| c.is_ascii_alphanumeric()) => expr = next,
+                        Some(next) if next.chars().any(|c| c.is_ascii_alphanumeric()) => {
+                            expr = next;
+                            dropped_words.extend(word);
+                        }
                         _ => break,
                     }
                 }
@@ -323,7 +345,24 @@ impl Sheet {
         }
 
         let kind = if raw.chars().any(|c| c.is_ascii_digit()) { LineKind::Error } else { LineKind::Text };
-        entry(LineOutput { kind, result: None, error: Some(last_err) })
+        entry(LineOutput { kind, result: None, error: Some(last_err) }, dropped_words)
+    }
+
+    /// Syntax tokens of line `idx` (0-based) whose text is `line`, using what the
+    /// last `evaluate` learned about it (prose vs. calculation, dropped words,
+    /// variables assigned up to this line). Falls back to the static rules when
+    /// `line` differs from the evaluated text.
+    pub fn highlight_line(&self, idx: usize, line: &str) -> Vec<Token> {
+        let entry = self.entries.get(idx).filter(|e| e.src == line);
+        let is_var = |w: &str| self.first_assign.get(w).is_some_and(|&i| i <= idx);
+        tokenize(
+            line,
+            &Hints {
+                kind: entry.map(|e| e.out.kind),
+                is_var: &is_var,
+                dropped: entry.map_or(&[], |e| &e.dropped),
+            },
+        )
     }
 }
 
@@ -342,14 +381,14 @@ fn forget_var(vars: &mut HashMap<String, usize>, name: &str) {
 }
 
 /// Heuristic: plain prose lines are not evaluated at all.
-fn looks_computable(expr: &str, is_assignment: bool, vars: &HashMap<String, usize>) -> bool {
+pub(crate) fn looks_computable(expr: &str, is_assignment: bool, is_var: &dyn Fn(&str) -> bool) -> bool {
     is_assignment
         || expr.chars().any(|c| c.is_ascii_digit() || "+-*/^()%$€£¥".contains(c))
         || REF_WORD.is_match(expr)
-        || expr.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| vars.contains_key(w))
+        || expr.split(|c: char| !c.is_alphanumeric() && c != '_').any(is_var)
 }
 
-fn strip_comment(s: &str) -> &str {
+pub(crate) fn strip_comment(s: &str) -> &str {
     match s.find("//") {
         Some(i) => &s[..i],
         None => s,
