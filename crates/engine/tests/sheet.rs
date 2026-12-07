@@ -85,3 +85,136 @@ fn currency_shorthand() {
     assert_eq!(one("$25k / 12"), "$2,083.33");
     assert_eq!(one("-$5 + $20"), "$15.00");
 }
+
+fn test_sheet() -> Sheet {
+    let rates = Rates::default();
+    rates.set_per_usd([("EUR".to_string(), 0.5)]);
+    Sheet::new(rates)
+}
+
+/// Lines exercising every kind of cross-line state: variables (incl. reassignment),
+/// prev/sum/line references, blocks, word dropping, errors and `=`/`;` inside expressions.
+const POOL: &[&str] = &[
+    "a = 2",
+    "a = a + 1",
+    "b = a * 10",
+    "a * b",
+    "b - 1",
+    "c = $25k / 12",
+    "c to EUR",
+    "Rent: $1,200",
+    "$10 for lunch + 15% tip",
+    "50 + 10%",
+    "20% off 50",
+    "3 kg to lb",
+    "sum",
+    "total * 2",
+    "prev / 2",
+    "ans + 1",
+    "line1 + line 2",
+    "line5 * 2",
+    "_l2 + 1",
+    "",
+    "# Header",
+    "// comment",
+    "1 + 1 // trailing",
+    "just some notes",
+    "1 +* 2",
+    "x = y + 1",
+    "d = e = 4",
+    "e + 1",
+    "1; 2",
+    "a == 3",
+    "unknownword",
+];
+
+/// Deterministic LCG so the property test needs no extra dependencies.
+struct Lcg(u64);
+impl Lcg {
+    fn next(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((self.0 >> 33) % n as u64) as usize
+    }
+}
+
+#[test]
+fn incremental_matches_full_randomized() {
+    for seed in 0..6 {
+        let mut rng = Lcg(seed);
+        let mut sheet = test_sheet();
+        let mut doc: Vec<String> =
+            (0..20 + rng.next(30)).map(|_| POOL[rng.next(POOL.len())].to_string()).collect();
+        for step in 0..60 {
+            let i = rng.next(doc.len());
+            match rng.next(6) {
+                0 => doc[i] = POOL[rng.next(POOL.len())].to_string(),
+                1 => doc.insert(i, POOL[rng.next(POOL.len())].to_string()),
+                2 if doc.len() > 1 => {
+                    doc.remove(i);
+                }
+                3 => doc[i].push_str(["1", " + 1", " ", "x", "%", "0"][rng.next(6)]),
+                4 => {
+                    // Typing at the end of the document.
+                    let last = doc.len() - 1;
+                    doc[last].push_str(["2", " * 3", "$"][rng.next(3)]);
+                }
+                _ => doc.push(POOL[rng.next(POOL.len())].to_string()),
+            }
+            let text = doc.join("\n");
+            let inc = sheet.evaluate(&text);
+            let full = test_sheet().evaluate(&text);
+            assert_eq!(inc, full, "seed {seed} step {step}:\n{text}");
+            // Re-evaluating unchanged text is a no-op.
+            assert_eq!(sheet.evaluate(&text), full);
+        }
+    }
+}
+
+#[test]
+fn incremental_across_checkpoints() {
+    // Long enough to cross several checkpoints, with a variable reassigned throughout.
+    let mut lines = vec!["v = 1".to_string()];
+    for i in 0..100 {
+        lines.push(if i % 7 == 0 { "v = v + 1".into() } else { format!("v * {i}") });
+        if i % 25 == 0 {
+            lines.push(String::new());
+        }
+    }
+    lines.push("sum".into());
+    let mut sheet = test_sheet();
+    sheet.evaluate(&lines.join("\n"));
+    for edit in [90, 3, 50, 50, 17, 101, 0] {
+        lines[edit] = format!("v = {edit}");
+        let text = lines.join("\n");
+        assert_eq!(sheet.evaluate(&text), test_sheet().evaluate(&text), "edit at {edit}");
+    }
+    // Appending and truncating.
+    lines.push("v + 1".into());
+    let text = lines.join("\n");
+    assert_eq!(sheet.evaluate(&text), test_sheet().evaluate(&text));
+    lines.truncate(40);
+    let text = lines.join("\n");
+    assert_eq!(sheet.evaluate(&text), test_sheet().evaluate(&text));
+}
+
+#[test]
+fn timed_out_lines_leave_no_state() {
+    let mut sheet = test_sheet();
+    sheet.line_timeout = std::time::Duration::ZERO;
+    let out = sheet.evaluate("a = 5\na + 1\n2 kg to lb");
+    assert!(out.iter().all(|o| o.result.is_none()));
+
+    sheet.line_timeout = std::time::Duration::from_secs(5);
+    sheet.invalidate();
+    let out = sheet.evaluate("a = 5\na + 1");
+    assert_eq!(out[1].result.as_deref(), Some("6"));
+}
+
+#[test]
+fn invalidate_resets_everything() {
+    let mut sheet = test_sheet();
+    sheet.evaluate("a = 5\na + 1");
+    sheet.invalidate();
+    let out = sheet.evaluate("a + 1");
+    assert_eq!(out, test_sheet().evaluate("a + 1"));
+}
