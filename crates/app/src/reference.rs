@@ -1,82 +1,83 @@
-//! The "?" reference window: a separate OS window listing everything the
-//! engine supports (`ez_calc_engine::reference`), with examples rendered in
-//! the user's editor font and syntax colours. Single instance: opening it
-//! again focuses the existing window.
+//! The "?" reference: a dialog over the pad listing everything the engine
+//! supports (`ez_calc_engine::reference`), with examples rendered in the
+//! user's editor font and syntax colours. F1 / the `?` button toggle it.
 
 use crate::highlight::Palette;
-use crate::settings::{self, AppSettings, Appearance};
+use crate::settings::AppSettings;
 use ez_calc_engine::reference::{Item, SECTIONS};
 use ez_calc_engine::{Sheet, TokenKind};
-use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Theme};
+use gpui_kit::component::dialog::DialogId;
+use gpui_kit::component::{ActiveTheme as _, Theme, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::ops::Range;
+use std::rc::{Rc, Weak};
 
-actions!(ez_calc, [OpenReference, CloseReference]);
-
-const CONTEXT: &str = "Reference";
+actions!(ez_calc, [OpenReference]);
 
 pub fn init(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("f1", OpenReference, None),
-        KeyBinding::new("escape", CloseReference, Some(CONTEXT)),
-        KeyBinding::new("ctrl-w", CloseReference, Some(CONTEXT)),
-        KeyBinding::new("cmd-w", CloseReference, Some(CONTEXT)),
-    ]);
-    cx.on_action(|_: &OpenReference, cx| open(cx));
-}
-
-/// The open reference window, if any.
-#[derive(Default)]
-enum ReferenceWindow {
-    #[default]
-    Closed,
-    /// `open_window` is in flight; ignore repeated requests.
-    Opening,
-    Open(AnyWindowHandle),
-}
-
-impl Global for ReferenceWindow {}
-
-/// Open the reference window, or focus it if it's already open.
-pub fn open(cx: &mut App) {
-    match cx.try_global::<ReferenceWindow>() {
-        Some(ReferenceWindow::Opening) => return,
-        Some(ReferenceWindow::Open(handle)) => {
-            // Fails if the window was closed since.
-            if handle.update(cx, |_, window, _| window.activate_window()).is_ok() {
-                return;
-            }
-        }
-        _ => {}
-    }
-    cx.set_global(ReferenceWindow::Opening);
-
-    let bounds = Bounds::centered(None, size(px(560.), px(640.)), cx);
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: Some(TitlebarOptions { title: Some("ez-calc reference".into()), ..Default::default() }),
-        app_id: Some("ez-calc".into()),
-        is_resizable: true,
-        window_min_size: Some(size(px(320.), px(240.))),
-        ..Default::default()
-    };
-    let task = gpui_kit::open_window(options, cx, |window, cx| {
-        settings::apply_appearance(Some(window), cx);
-        cx.new(|cx| Reference::new(window, cx))
+    cx.bind_keys([KeyBinding::new("f1", OpenReference, None)]);
+    // Handled app-wide so it also works while the dialog itself has focus
+    // (the dialog layer isn't under the pad in the dispatch tree).
+    cx.on_action(|_: &OpenReference, cx| {
+        let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) else { return };
+        // The window may be mid-update (key dispatch); act once it's released.
+        cx.defer(move |cx| {
+            window.update(cx, |_, window, cx| toggle(window, cx)).ok();
+        });
     });
-    cx.spawn(async move |cx| {
-        let state = match task.await {
-            Ok((handle, _)) => ReferenceWindow::Open(handle),
-            Err(e) => {
-                eprintln!("ez-calc: failed to open the reference window: {e}");
-                ReferenceWindow::Closed
-            }
-        };
-        cx.update(|cx| cx.set_global(state));
-    })
-    .detach();
+}
+
+/// Precomputed example lines (shared by every opening) and the open dialog.
+#[derive(Default)]
+struct ReferenceState {
+    lines: Option<Rc<Lines>>,
+    /// The open dialog: its id, and a token its builder holds, so the dialog
+    /// is known gone (Esc, overlay, close button) once the token is dropped.
+    open: Option<(DialogId, Weak<()>)>,
+}
+
+impl Global for ReferenceState {}
+
+/// Per section, per item: the example's lines (empty for non-examples).
+type Lines = Vec<Vec<Vec<Line>>>;
+
+/// Open the reference dialog over `window`, or close it if it's open. Does
+/// nothing while another dialog (Settings) is open, so dialogs never stack.
+fn toggle(window: &mut Window, cx: &mut App) {
+    let open = cx.default_global::<ReferenceState>().open.clone();
+    if let Some((id, token)) = open
+        && token.strong_count() > 0
+    {
+        window.close_dialog_by_id(id, cx);
+        return;
+    }
+    if window.has_active_dialog(cx) {
+        return;
+    }
+    let lines = cx
+        .default_global::<ReferenceState>()
+        .lines
+        .get_or_insert_with(|| {
+            Rc::new(SECTIONS.iter().map(|section| section.items.iter().map(example_lines).collect()).collect())
+        })
+        .clone();
+    let token = Rc::new(());
+    let weak = Rc::downgrade(&token);
+    let id = window.open_dialog(cx, move |dialog, window, cx| {
+        let _alive = &token;
+        // Capped to the window; the dialog body scrolls.
+        dialog.title("Reference").w(px(760.)).h(window.viewport_size().height).child(content(&lines, cx))
+    });
+    cx.global_mut::<ReferenceState>().open = Some((id, weak));
+}
+
+/// Whether the reference dialog is mounted (open, or still playing its exit).
+#[cfg(test)]
+pub fn is_open(cx: &App) -> bool {
+    cx.try_global::<ReferenceState>()
+        .and_then(|s| s.open.as_ref())
+        .is_some_and(|(_, token)| token.strong_count() > 0)
 }
 
 /// One line of an example, with its syntax tokens precomputed.
@@ -84,34 +85,6 @@ struct Line {
     text: &'static str,
     result: &'static str,
     tokens: Vec<(Range<usize>, TokenKind)>,
-}
-
-pub struct Reference {
-    focus: FocusHandle,
-    /// Per section, per item: the example's lines (empty for non-examples).
-    lines: Vec<Vec<Vec<Line>>>,
-    _subscriptions: Vec<Subscription>,
-}
-
-impl Reference {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let focus = cx.focus_handle();
-        focus.focus(window, cx);
-        let lines = SECTIONS
-            .iter()
-            .map(|section| section.items.iter().map(example_lines).collect())
-            .collect();
-        let subscriptions = vec![cx.observe_window_appearance(window, |_, window, cx| {
-            if AppSettings::get(cx).appearance == Appearance::System {
-                settings::apply_appearance(Some(window), cx);
-            }
-        })];
-        Self { focus, lines, _subscriptions: subscriptions }
-    }
-
-    fn close(&mut self, _: &CloseReference, window: &mut Window, _: &mut Context<Self>) {
-        window.remove_window();
-    }
 }
 
 /// Evaluate an example as a sheet so highlighting knows its variables and prose.
@@ -130,82 +103,67 @@ fn example_lines(item: &Item) -> Vec<Line> {
         .collect()
 }
 
-impl Render for Reference {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let settings = AppSettings::get(cx);
-        let font = settings.font_family(cx);
-        let font_size = px(settings.font_size.clamp(10., 20.));
-        let theme = cx.theme();
-        let palette = Palette::from_theme(theme);
+/// The reference body: every section with its examples, units and keys.
+fn content(lines: &Lines, cx: &App) -> impl IntoElement {
+    let settings = AppSettings::get(cx);
+    let font = settings.font_family(cx);
+    let font_size = px(settings.font_size.clamp(10., 20.));
+    let theme = cx.theme();
+    let palette = Palette::from_theme(theme);
 
-        let sections = SECTIONS.iter().zip(&self.lines).enumerate().map(|(i, (section, lines))| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .when(i > 0, |d| d.mt_5())
-                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(section.title))
-                .when(!section.blurb.is_empty(), |d| {
-                    d.child(div().text_sm().text_color(theme.muted_foreground).mb_1().child(section.blurb))
-                })
-                .children(section.items.iter().zip(lines).map(|(item, lines)| match item {
-                    Item::Example(example) => {
-                        example_row(lines, example.note, &font, font_size, &palette, theme).into_any_element()
-                    }
-                    Item::Units { category, units } => div()
-                        .flex()
-                        .flex_row()
-                        .gap_3()
-                        .text_sm()
-                        .child(div().w(px(96.)).flex_none().text_color(theme.muted_foreground).child(*category))
-                        .child(
-                            div()
-                                .flex_1()
-                                .font_family(font.clone())
-                                .text_color(palette.style(TokenKind::Unit).color.unwrap_or(theme.foreground))
-                                .child(*units),
-                        )
-                        .into_any_element(),
-                    Item::Key { keys, action } => div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_3()
-                        .text_sm()
-                        .child(
-                            div().w(px(170.)).flex_none().flex().child(
-                                div()
-                                    .px_1p5()
-                                    .rounded(px(4.))
-                                    .bg(theme.secondary)
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .font_family(font.clone())
-                                    .text_xs()
-                                    .child(*keys),
-                            ),
-                        )
-                        .child(div().flex_1().child(*action))
-                        .into_any_element(),
-                }))
-        });
-
+    let sections = SECTIONS.iter().zip(lines.iter()).enumerate().map(|(i, (section, lines))| {
         div()
-            .id("reference")
-            .key_context(CONTEXT)
-            .track_focus(&self.focus)
-            .on_action(cx.listener(Self::close))
-            .size_full()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .child(
-                div()
-                    .id("reference-scroll")
-                    .size_full()
-                    .overflow_y_scrollbar()
-                    .child(div().flex().flex_col().max_w(px(760.)).px_5().py_4().children(sections)),
-            )
-    }
+            .flex()
+            .flex_col()
+            .gap_1()
+            .when(i > 0, |d| d.mt_5())
+            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(section.title))
+            .when(!section.blurb.is_empty(), |d| {
+                d.child(div().text_sm().text_color(theme.muted_foreground).mb_1().child(section.blurb))
+            })
+            .children(section.items.iter().zip(lines).map(|(item, lines)| match item {
+                Item::Example(example) => {
+                    example_row(lines, example.note, &font, font_size, &palette, theme).into_any_element()
+                }
+                Item::Units { category, units } => div()
+                    .flex()
+                    .flex_row()
+                    .gap_3()
+                    .text_sm()
+                    .child(div().w(px(96.)).flex_none().text_color(theme.muted_foreground).child(*category))
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_family(font.clone())
+                            .text_color(palette.style(TokenKind::Unit).color.unwrap_or(theme.foreground))
+                            .child(*units),
+                    )
+                    .into_any_element(),
+                Item::Key { keys, action } => div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .text_sm()
+                    .child(
+                        div().w(px(170.)).flex_none().flex().child(
+                            div()
+                                .px_1p5()
+                                .rounded(px(4.))
+                                .bg(theme.secondary)
+                                .border_1()
+                                .border_color(theme.border)
+                                .font_family(font.clone())
+                                .text_xs()
+                                .child(*keys),
+                        ),
+                    )
+                    .child(div().flex_1().child(*action))
+                    .into_any_element(),
+            }))
+    });
+
+    div().flex().flex_col().pb_2().children(sections)
 }
 
 /// An example: its lines with NumPad-style result pills, the note on the right.
@@ -267,26 +225,3 @@ fn example_row(
         )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{OpenReference, ReferenceWindow};
-    use crate::settings::AppSettings;
-    use gpui_kit::TestAppContext;
-
-    #[gpui_kit::test]
-    fn opening_twice_keeps_a_single_window(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(AppSettings::default());
-            super::init(cx);
-        });
-        cx.update(|cx| cx.dispatch_action(&OpenReference));
-        cx.run_until_parked();
-        assert_eq!(cx.windows().len(), 1);
-        assert!(cx.update(|cx| matches!(cx.global::<ReferenceWindow>(), ReferenceWindow::Open(_))));
-
-        cx.update(|cx| cx.dispatch_action(&OpenReference));
-        cx.run_until_parked();
-        assert_eq!(cx.windows().len(), 1);
-    }
-}

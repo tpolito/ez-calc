@@ -9,8 +9,6 @@ mod vim;
 use document::Document;
 use gpui_kit::*;
 use pad::{OpenSettings, Pad};
-use std::cell::Cell;
-use std::rc::Rc;
 
 actions!(ez_calc, [Quit]);
 
@@ -28,15 +26,9 @@ fn main() {
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
 
-        // The pad is the app: closing it quits (taking the reference window
-        // with it); closing the reference window alone does not.
-        let main_window: Rc<Cell<Option<WindowId>>> = Rc::default();
-        cx.on_window_closed({
-            let main_window = main_window.clone();
-            move |cx, closed| {
-                if main_window.get() == Some(closed) || cx.windows().is_empty() {
-                    cx.quit();
-                }
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
             }
         })
         .detach();
@@ -50,8 +42,7 @@ fn main() {
             ..Default::default()
         };
 
-        gpui_kit::open_window(options, cx, move |window, cx| {
-            main_window.set(Some(window.window_handle().window_id()));
+        gpui_kit::open_window(options, cx, |window, cx| {
             // With "System" appearance, prefer the window's view of it (more reliable on Linux).
             settings::apply_appearance(Some(window), cx);
             let pad = cx.new(|cx| Pad::new(Document::scratch(), window, cx));

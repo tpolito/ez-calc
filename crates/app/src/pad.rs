@@ -469,7 +469,7 @@ mod tests {
     //! keystroke interceptor, the editor's bindings and its text input.
     use super::{AppSettings, Document, Mode, Pad};
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle, px, size};
+    use gpui_kit::{AppContext as _, Entity, Focusable as _, TestAppContext, WindowHandle, px, size};
 
     fn open(cx: &mut TestAppContext, name: &str, text: &str) -> (WindowHandle<gpui_kit::base::Root>, Entity<Pad>) {
         let path = std::env::temp_dir().join(format!("ez-calc-vim-test-{}-{name}.calc", std::process::id()));
@@ -477,6 +477,7 @@ mod tests {
         cx.update(|cx| {
             gpui_kit::init(cx);
             cx.set_global(AppSettings { vim_mode: true, ..Default::default() });
+            crate::reference::init(cx);
         });
         let mut pad = None;
         let window = cx.open_window(size(px(800.), px(480.)), |window, cx| {
@@ -555,19 +556,97 @@ mod tests {
         assert_eq!(state(cx, &pad).0, " × 3\nx\ny\nrent 5 + 1\nsum\nrent 5 + 1");
     }
 
-    /// F1 isn't a vim key: in Normal mode it still reaches the app's binding.
+    fn press(cx: &mut TestAppContext, window: WindowHandle<gpui_kit::base::Root>, key: &str) {
+        cx.update_window(window.into(), |_, window, cx| window.press(key, cx)).unwrap();
+        settle(cx, window);
+    }
+
+    /// Let a closing dialog finish its exit transition and unmount.
+    fn settle(cx: &mut TestAppContext, window: WindowHandle<gpui_kit::base::Root>) {
+        for _ in 0..3 {
+            cx.executor().advance_clock(std::time::Duration::from_secs(1));
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, _| window.refresh()).unwrap();
+            cx.run_until_parked();
+        }
+    }
+
+    fn editor_focused(cx: &mut TestAppContext, window: WindowHandle<gpui_kit::base::Root>, pad: &Entity<Pad>) -> bool {
+        cx.update_window(window.into(), |_, window, cx| pad.read(cx).editor.read(cx).focus_handle(cx).is_focused(window))
+            .unwrap()
+    }
+
+    fn reference_open(cx: &mut TestAppContext) -> bool {
+        cx.update(|cx| crate::reference::is_open(cx))
+    }
+
+    /// F1 isn't a vim key: in Normal mode it opens the reference dialog, F1
+    /// again closes it, and vim keeps working in the editor afterwards.
     #[gpui_kit::test]
-    fn f1_opens_the_reference_in_vim_normal_mode(cx: &mut TestAppContext) {
+    fn f1_toggles_the_reference_dialog_in_vim_normal_mode(cx: &mut TestAppContext) {
         let (window, pad) = open(cx, "f1", "1 + 1");
-        let opened = std::rc::Rc::new(std::cell::Cell::new(0));
-        cx.update(|cx| {
-            cx.bind_keys([gpui_kit::KeyBinding::new("f1", crate::reference::OpenReference, None)]);
-            let opened = opened.clone();
-            cx.on_action(move |_: &crate::reference::OpenReference, _| opened.set(opened.get() + 1));
-        });
-        cx.update_window(window.into(), |_, window, cx| window.press("f1", cx)).unwrap();
-        assert_eq!(opened.get(), 1);
+        press(cx, window, "f1");
+        assert!(reference_open(cx));
+        assert!(!editor_focused(cx, window, &pad));
         assert_eq!(state(cx, &pad), ("1 + 1".into(), 0, Mode::Normal));
+
+        // While open, typing doesn't reach the pad.
+        feed(cx, window, "x");
+        assert_eq!(state(cx, &pad).0, "1 + 1");
+
+        press(cx, window, "f1");
+        assert!(!reference_open(cx));
+        assert!(editor_focused(cx, window, &pad));
+        feed(cx, window, "x");
+        assert_eq!(state(cx, &pad), (" + 1".into(), 0, Mode::Normal));
+    }
+
+    /// Esc closes it (dialog default) and gives the editor its focus back.
+    #[gpui_kit::test]
+    fn escape_closes_the_reference_dialog(cx: &mut TestAppContext) {
+        let (window, pad) = open(cx, "esc", "ab");
+        press(cx, window, "f1");
+        assert!(reference_open(cx));
+        press(cx, window, "escape");
+        assert!(!reference_open(cx));
+        assert!(editor_focused(cx, window, &pad));
+        assert_eq!(state(cx, &pad).2, Mode::Normal);
+        feed(cx, window, "x");
+        assert_eq!(state(cx, &pad).0, "b");
+    }
+
+    /// Repeated requests (the `?` button, F1) toggle a single dialog, and the
+    /// reference doesn't open over Settings.
+    #[gpui_kit::test]
+    fn the_reference_dialog_never_stacks(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let (window, _pad) = open(cx, "stack", "1");
+        let dialogs = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| window.has_active_dialog(cx)).unwrap()
+        };
+        let request = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.dispatch_action(Box::new(crate::reference::OpenReference), cx)
+            })
+            .unwrap();
+            settle(cx, window);
+        };
+        request(cx);
+        assert!(reference_open(cx) && dialogs(cx));
+        request(cx);
+        assert!(!reference_open(cx) && !dialogs(cx));
+
+        // Another dialog (as Settings) is open: F1 leaves it alone.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.open_dialog(cx, |dialog, _, _| dialog.title("Other"));
+        })
+        .unwrap();
+        settle(cx, window);
+        assert!(dialogs(cx));
+        press(cx, window, "f1");
+        assert!(!reference_open(cx) && dialogs(cx));
+        press(cx, window, "escape");
+        assert!(!dialogs(cx));
     }
 
     #[gpui_kit::test]

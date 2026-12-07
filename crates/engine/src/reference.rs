@@ -157,8 +157,8 @@ pub const SECTIONS: &[Section] = &[
         items: &[
             key("Click a result", "Copy it to the clipboard"),
             key("Ctrl/Cmd + ,", "Settings"),
-            key("F1", "This reference"),
-            key("Esc, Ctrl/Cmd + W", "Close this reference"),
+            key("F1", "Open or close this reference"),
+            key("Esc", "Close this reference"),
             key("Ctrl/Cmd + F", "Search"),
             key("Ctrl+Z, Ctrl+Y", "Undo, redo (Cmd+Z, Cmd+Shift+Z on macOS)"),
             key("Ctrl/Cmd + Q", "Quit"),
