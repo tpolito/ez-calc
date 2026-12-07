@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ez-calc
+GenericName=Calculator
+Comment=Notepad calculator
+Exec=ez-calc
+Icon=ez-calc
+Terminal=false
+Categories=Utility;Calculator;
+Keywords=calc;calculator;math;units;soulver;numpad;
+StartupWMClass=ez-calc
