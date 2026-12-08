@@ -1,5 +1,7 @@
 # ez-calc
 
+<img width="1490" height="1012" alt="image" src="https://github.com/user-attachments/assets/d6f27c0e-ff32-44bc-b013-61a8e958a466" />
+
 A small, fast notepad calculator in the style of Soulver and NumPad: type plain text and each line's result appears beside it.
 
 ```
