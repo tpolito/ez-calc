@@ -1,0 +1,68 @@
+namespace fend
+
+@derive(Copy, Eq)
+pub enum BaseKind { Binary, Octal, Hex, Custom, Plain }
+
+/// Number base (2 to 36) and how it is written: `0x`, `0o`, `0b`, `N#` or no prefix.
+@derive(Copy, Eq)
+pub struct Base {
+    pub kind: BaseKind
+    pub n: u64
+}
+
+pub const DECIMAL: Base = Base { kind: BaseKind.Plain, n: 10 }
+priv const HEX: Base = Base { kind: BaseKind.Hex, n: 16 }
+
+pub fn Base.plain(n: u64) -> Base fails { Err } { base_checked(.Plain, n)? }
+
+priv fn base_checked(kind: BaseKind, n: u64) -> Base fails { Err } {
+    if n < 2 { fail .Msg("base must be at least 2") }
+    if n > 36 { fail .Msg("base cannot be larger than 36") }
+    Base { kind, n }
+}
+
+pub fn Base.has_prefix(b: Base) -> bool { !(b.kind is .Plain) }
+
+pub fn Base.prefix(b: Base) -> str {
+    match b.kind {
+        .Binary => "0b"
+        .Octal => "0o"
+        .Hex => "0x"
+        .Custom => "${b.n}#"
+        .Plain => ""
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Style {
+    ImproperFraction
+    /// `1 1/2`
+    MixedFraction
+    /// Decimal digits, recurring ones in parentheses.
+    ExactFloat
+    DecimalPlaces(u64)
+    SignificantFigures(u64)
+    /// Exact digits if they end, otherwise 10 decimal places.
+    Auto
+    /// Exact digits if they end, otherwise a mixed fraction, keeping multiples of pi.
+    Exact
+}
+
+pub fn Style.text(s: Style) -> str {
+    match s {
+        .ImproperFraction => "fraction"
+        .MixedFraction => "mixed_fraction"
+        .ExactFloat => "float"
+        .DecimalPlaces(n) => "$n dp"
+        .SignificantFigures(n) => "$n sf"
+        .Auto => "auto"
+        .Exact => "exact"
+    }
+}
+
+priv fn digit_value(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { (c - '0').to_u64() }
+    else if c >= 'a' && c <= 'z' { (c - 'a').to_u64() + 10 }
+    else if c >= 'A' && c <= 'Z' { (c - 'A').to_u64() + 10 }
+    else { 99 }
+}

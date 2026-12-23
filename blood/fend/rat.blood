@@ -1,0 +1,522 @@
+namespace fend
+
+/// Exact fraction, not necessarily in lowest terms (like fend's `BigRat`).
+pub struct BigRat {
+    neg: bool = false
+    num: BigUint
+    den: BigUint = BigUint.Small(1)
+}
+
+pub fn BigRat.int(n: u64) -> BigRat { BigRat { num: .Small(n) } }
+
+pub fn BigRat.of(move num: BigUint) -> BigRat { BigRat { num } }
+
+pub fn BigRat.neg(move a: BigRat) -> BigRat {
+    a.neg = !a.neg
+    a
+}
+
+pub fn BigRat.is_zero(a: BigRat) -> bool { a.num.is_zero() }
+
+pub fn BigRat.is_one(a: BigRat) -> bool { !a.neg && a.num == a.den }
+
+pub fn BigRat.is_integer(a: BigRat) -> bool { a.den.is_one() }
+
+/// Strictly below / above zero.
+pub fn BigRat.is_neg(a: BigRat) -> bool { a.neg && !a.num.is_zero() }
+
+pub fn BigRat.is_pos(a: BigRat) -> bool { !a.neg && !a.num.is_zero() }
+
+pub fn BigRat.cmp(a: BigRat, b: BigRat, deadline: u64) -> Ordering fails { Err } {
+    if a.num.is_zero() && b.num.is_zero() { return .Equal }
+    let a_neg = a.is_neg()
+    if a_neg != b.is_neg() { return if a_neg { .Less } else { .Greater } }
+    let mag = if a.den == b.den {
+        std.Ord.cmp(a.num, b.num)
+    } else {
+        std.Ord.cmp(a.num.mul(b.den, deadline)?, b.num.mul(a.den, deadline)?)
+    }
+    if a_neg { mag.reverse() } else { mag }
+}
+
+pub fn BigRat.simplify(move a: BigRat, deadline: u64) -> BigRat fails { Err } {
+    if a.den.is_one() { return a }
+    let g = a.num.gcd(a.den, deadline)?
+    if g.is_one() { return a }
+    BigRat { neg: a.neg, num: a.num.div(g, deadline)?, den: a.den.div(g, deadline)? }
+}
+
+pub fn BigRat.add(a: BigRat, b: BigRat, deadline: u64) -> BigRat fails { Err } {
+    if a.den == b.den { return signed_sum(a.neg, a.num, b.neg, b.num, a.den.clone()) }
+    let g = a.den.gcd(b.den, deadline)?
+    let scale_a = b.den.div(g, deadline)?
+    let scale_b = a.den.div(g, deadline)?
+    let den = a.den.mul(scale_a, deadline)?
+    signed_sum(a.neg, a.num.mul(scale_a, deadline)?, b.neg, b.num.mul(scale_b, deadline)?, move den)
+}
+
+priv fn signed_sum(an: bool, a: BigUint, bn: bool, b: BigUint, move den: BigUint) -> BigRat {
+    if an == bn { return BigRat { neg: an, num: a.add(b), den } }
+    if a < b { BigRat { neg: bn, num: b.sub(a), den } } else { BigRat { neg: an, num: a.sub(b), den } }
+}
+
+pub fn BigRat.mul(a: BigRat, b: BigRat, deadline: u64) -> BigRat fails { Err } {
+    BigRat { neg: a.neg != b.neg, num: a.num.mul(b.num, deadline)?, den: a.den.mul(b.den, deadline)? }
+}
+
+pub fn BigRat.div(a: BigRat, b: BigRat, deadline: u64) -> BigRat fails { Err } {
+    if b.num.is_zero() { fail .Msg("division by zero") }
+    BigRat { neg: a.neg != b.neg, num: a.num.mul(b.den, deadline)?, den: a.den.mul(b.num, deadline)? }
+}
+
+pub fn BigRat.modulo(a: BigRat, b: BigRat, deadline: u64) -> BigRat fails { Err } {
+    if b.num.is_zero() { fail .Msg("modulo by zero") }
+    let x = simplify(a.clone(), deadline)?
+    let y = simplify(b.clone(), deadline)?
+    if x.is_neg() || y.neg || !x.den.is_one() || !y.den.is_one() {
+        fail .Msg("modulo is only supported for positive integers")
+    }
+    let (_, r) = x.num.divmod(y.num, deadline)?
+    BigRat.of(move r)
+}
+
+priv fn simplify(move a: BigRat, deadline: u64) -> BigRat fails { Err } { BigRat.simplify(move a, deadline)? }
+
+/// The integer value of a non-negative whole number.
+pub fn BigRat.to_biguint(a: BigRat, deadline: u64) -> BigUint fails { Err } {
+    if a.is_neg() { fail .Msg("negative numbers are not allowed") }
+    let x = simplify(a.clone(), deadline)?
+    if !x.den.is_one() { fail .Msg("cannot convert fraction to integer") }
+    move x.num
+}
+
+pub fn BigRat.to_u64(a: BigRat, deadline: u64) -> u64 fails { Err } { a.to_biguint(deadline)?.to_u64()? }
+
+pub fn BigRat.to_i64(a: BigRat, deadline: u64) -> i64 fails { Err } {
+    let x = simplify(a.clone(), deadline)?
+    if !x.den.is_one() { fail .Msg("cannot convert fraction to integer") }
+    let n = x.num.to_u64()?
+    if n > std.i64.MAX.to_u64() { fail out_of_range("$n", "(-∞, 9223372036854775807)") }
+    if x.neg { -(n.to_i64()) } else { n.to_i64() }
+}
+
+pub fn BigRat.to_f64(a: BigRat, deadline: u64) -> f64 fails { Err } {
+    if a.num.is_zero() { return 0.0 }
+    let x = simplify(a.clone(), deadline)?
+    let q = x.num.to_f64() / x.den.to_f64()
+    if x.neg { -q } else { q }
+}
+
+/// fend's conversion: 64 fractional bits, read as a count of 1/(2^64 - 1).
+pub fn BigRat.from_f64(f: f64) -> BigRat {
+    let two64: f64 = 18446744073709551616.0
+    let scaled = std.f64.abs(f) * two64
+    let lo: u64 = 0
+    let hi: u64 = 0
+    if scaled >= two64 * two64 {
+        lo = std.u64.MAX
+        hi = std.u64.MAX
+    } else if scaled >= two64 {
+        hi = std.f64.floor(scaled / two64).to_u64()
+        lo = (scaled - hi.to_f64() * two64).to_u64()
+    } else {
+        lo = scaled.to_u64()
+    }
+    let p = std.u64.mul_wide(hi, std.u64.MAX)
+    let num = canon([p.lo, p.hi]).add(.Small(lo))
+    BigRat { neg: f < 0.0, num, den: .Small(std.u64.MAX) }
+}
+
+
+/// The number as a whole, non-negative operand, with fend's messages.
+priv fn BigRat.whole(a: BigRat, deadline: u64) -> BigUint fails { Err } {
+    let x = simplify(a.clone(), deadline)?
+    if !x.den.is_one() { fail .Msg("${x.plain(deadline)?} is not an integer") }
+    if x.is_neg() { fail out_of_range(x.plain(deadline)?, "[0, ∞)") }
+    move x.num
+}
+
+pub fn BigRat.factorial(a: BigRat, deadline: u64) -> BigRat fails { Err } {
+    BigRat.of(a.whole(deadline)?.factorial(deadline)?)
+}
+
+pub fn BigRat.bitwise(a: BigRat, b: BigRat, op: Bitwise, deadline: u64) -> BigRat fails { Err } {
+    let x = a.whole(deadline)?
+    let y = b.whole(deadline)?
+    BigRat.of(match op {
+        .And => x.bitwise(y, .And)
+        .Or => x.bitwise(y, .Or)
+        .Xor => x.bitwise(y, .Xor)
+        .ShiftLeft => x.shl(y.to_u64()?)?
+        .ShiftRight => x.shr(y.to_u64()?)
+    })
+}
+
+pub fn BigRat.combination(n: BigRat, r: BigRat, deadline: u64) -> BigRat fails { Err } {
+    let top = n.factorial(deadline)?
+    let bottom = r.factorial(deadline)?
+    let rest = n.add(neg(r.clone()), deadline)?.factorial(deadline)?
+    top.div(bottom.mul(rest, deadline)?, deadline)?
+}
+
+pub fn BigRat.permutation(n: BigRat, r: BigRat, deadline: u64) -> BigRat fails { Err } {
+    let top = n.factorial(deadline)?
+    let rest = n.add(neg(r.clone()), deadline)?.factorial(deadline)?
+    top.div(rest, deadline)?
+}
+
+priv fn neg(move a: BigRat) -> BigRat { BigRat.neg(move a) }
+
+// ---- powers, roots, logarithms ----
+
+pub fn BigRat.pow(a: BigRat, b: BigRat, deadline: u64) -> Exact<BigRat> fails { Err } {
+    let x = simplify(a.clone(), deadline)?
+    let y = simplify(b.clone(), deadline)?
+    if x.is_neg() && !y.den.is_one() { fail .Msg("roots of negative numbers are not supported") }
+    if y.neg {
+        let inverse = x.pow(neg(move y), deadline)?
+        return Exact { value: BigRat.int(1).div(inverse.value, deadline)?, exact: inverse.exact }
+    }
+    let res = BigRat {
+        neg: x.neg && !y.num.is_even()
+        num: x.num.pow(y.num, deadline)?
+        den: x.den.pow(y.num, deadline)?
+    }
+    if y.den.is_one() { return Exact { value: move res, exact: true } }
+    res.root_n(y.den, deadline)?
+}
+
+pub fn BigRat.root_n(a: BigRat, n: BigUint, deadline: u64) -> Exact<BigRat> fails { Err } {
+    if a.is_neg() { fail .Msg("roots of negative numbers are not supported") }
+    if a.num.is_zero() { return Exact { value: a.clone(), exact: true } }
+    let num = a.num.root_n(n, deadline)?
+    let den = a.den.root_n(n, deadline)?
+    if num.exact && den.exact {
+        return Exact { value: BigRat { num: move num.value, den: move den.value }, exact: true }
+    }
+    let top = if num.exact { BigRat.of(move num.value) } else { bisect_root(num.value, a.num, n, deadline)? }
+    let bottom = if den.exact { BigRat.of(move den.value) } else { bisect_root(den.value, a.den, n, deadline)? }
+    Exact { value: top.div(bottom, deadline)?, exact: false }
+}
+
+/// 50 bisection steps between `floor` and `floor + 1`.
+priv fn bisect_root(floor: BigUint, val: BigUint, n: BigUint, deadline: u64) -> BigRat fails { Err } {
+    let target = BigRat.of(val.clone())
+    let exp = BigRat.of(n.clone())
+    let two = BigRat.int(2)
+    let low = BigRat.of(floor.clone())
+    let high = low.add(BigRat.int(1), deadline)?
+    for _ in 0u64..50 {
+        let guess = low.add(high, deadline)?.div(two, deadline)?
+        if guess.pow(exp, deadline)?.value.cmp(target, deadline)? is .Less { low = move guess } else { high = move guess }
+    }
+    low.add(high, deadline)?.div(two, deadline)?
+}
+
+pub fn BigRat.exp(a: BigRat, deadline: u64) -> Exact<BigRat> fails { Err } {
+    if a.num.is_zero() { return Exact { value: BigRat.int(1), exact: true } }
+    Exact { value: BigRat.from_f64(std.f64.exp(a.to_f64(deadline)?)), exact: false }
+}
+
+pub fn BigRat.log2(a: BigRat, deadline: u64) -> BigRat fails { Err } {
+    if !a.is_pos() { fail out_of_range(a.plain(deadline)?, "(0, ∞)") }
+    BigRat.from_f64(a.num.log2()? - a.den.log2()?)
+}
+
+pub fn BigRat.ln(a: BigRat, deadline: u64) -> Exact<BigRat> fails { Err } {
+    if a.is_one() { return Exact { value: BigRat.int(0), exact: true } }
+    let log2_e: f64 = 1.4426950408889634
+    Exact { value: a.log2(deadline)?.div(BigRat.from_f64(log2_e), deadline)?, exact: false }
+}
+
+pub fn BigRat.log10(a: BigRat, deadline: u64) -> BigRat fails { Err } {
+    let log2_10: f64 = 3.321928094887362
+    a.log2(deadline)?.div(BigRat.from_f64(log2_10), deadline)?
+}
+
+/// Functions computed in floating point.
+pub enum Float { Sin, Cos, Asin, Acos, Atan, Sinh, Cosh, Tanh, Asinh, Acosh, Atanh, Floor, Ceil, Round }
+
+pub fn BigRat.float(a: BigRat, f: Float, deadline: u64) -> BigRat fails { Err } {
+    let one = BigRat.int(1)
+    match f {
+        .Asin | .Acos => {
+            let mag = BigRat { neg: false, ..a.clone() }
+            if mag.cmp(one, deadline)? is .Greater { fail out_of_range(a.plain(deadline)?, "(-1, 1)") }
+        }
+        .Acosh => if a.cmp(one, deadline)? is .Less { fail out_of_range(a.plain(deadline)?, "[1, ∞)") }
+        .Atanh => {
+            let mag = BigRat { neg: false, ..a.clone() }
+            if !(mag.cmp(one, deadline)? is .Less) { fail out_of_range(a.plain(deadline)?, "(-1, 1)") }
+        }
+        _ => {}
+    }
+    let x = a.to_f64(deadline)?
+    BigRat.from_f64(match f {
+        .Sin => std.f64.sin(x)
+        .Cos => std.f64.cos(x)
+        .Asin => std.f64.asin(x)
+        .Acos => std.f64.acos(x)
+        .Atan => std.f64.atan(x)
+        .Sinh => std.f64.sinh(x)
+        .Cosh => std.f64.cosh(x)
+        .Tanh => std.f64.tanh(x)
+        // The formulas Rust's std uses.
+        .Asinh => {
+            let ax = std.f64.abs(x)
+            let ix = 1.0 / ax
+            std.f64.copysign(std.f64.log1p(ax + (ax / (std.f64.hypot(1.0, ix) + ix))), x)
+        }
+        .Acosh => std.f64.ln(x + (std.f64.sqrt(x - 1.0) * std.f64.sqrt(x + 1.0)))
+        .Atanh => {
+            let ax = std.f64.abs(x)
+            std.f64.copysign(0.5 * std.f64.log1p((2.0 * ax) / (1.0 - ax)), x)
+        }
+        .Floor => std.f64.floor(x)
+        .Ceil => std.f64.ceil(x)
+        .Round => std.f64.round(x)
+    })
+}
+
+pub fn BigRat.atan2(a: BigRat, b: BigRat, deadline: u64) -> BigRat fails { Err } {
+    BigRat.from_f64(std.f64.atan2(a.to_f64(deadline)?, b.to_f64(deadline)?))
+}
+
+// ---- formatting ----
+
+/// How many digits to print after the point.
+@derive(Copy, Eq)
+priv enum Limit {
+    All
+    Places(u64)
+    /// Zeros right after the point don't count.
+    PlacesAfterZeros(u64)
+    /// Cut off instead of rounding.
+    Cut(u64)
+}
+
+priv enum Step {
+    Digit { rest: BigUint, digit: u64 }
+    End { round_up: bool }
+}
+
+/// Digits of a whole number, those past `sf` significant figures as zeros.
+priv fn uint_text(x: BigUint, base: Base, sf: Option<u64>, deadline: u64) -> Exact<str> fails { Err } {
+    let digits = x.digits(base.n, deadline)?
+    let .Some(keep) = sf else { return Exact { value: move digits, exact: true } }
+    if x.is_zero() { return Exact { value: move digits, exact: true } }
+    let d: [u8] = digits
+    let significant = d.len()
+    while d[significant - 1] == '0' { significant -= 1 }
+    let out: str = ""
+    for i in 0..d.len() { out.push_byte(if i >= keep { '0' } else { d[i] }) }
+    Exact { value: move out, exact: keep >= significant }
+}
+
+/// Plain text for error messages.
+priv fn BigRat.plain(a: BigRat, deadline: u64) -> str fails { Err } {
+    let out = a.format(DECIMAL, .Auto, "", false, deadline)?
+    move out.value
+}
+
+/// `term` is `""`, `"i"`, `"π"` or `"πi"`.
+pub fn BigRat.format(a: BigRat, base: Base, style: Style, term: str, parens: bool, deadline: u64) -> Exact<str> fails { Err } {
+    let x = simplify(a.clone(), deadline)?
+    let minus: str = if x.is_neg() { "-" } else { "" }
+    let spaced = term.len() > 0 && base.n > 10
+    let sf: Option<u64> = if style is .SignificantFigures(n) { .Some(n) } else { .None }
+
+    if x.den.is_one() {
+        if term.len() > 0 && !base.has_prefix() && x.num.is_one() { return Exact { value: "$minus$term", exact: true } }
+        let n = uint_text(x.num, base, sf, deadline)?
+        let out = "$minus${if parens && term.len() > 0 { "(" } else { "" }}${base.prefix()}${n.value}"
+        if spaced { out.push(" ") }
+        out.push(term)
+        if parens && term.len() > 0 { out.push(")") }
+        return Exact { value: move out, exact: n.exact }
+    }
+
+    // `None` until somebody asks whether the digits end.
+    let ends: Option<bool> = .None
+    if style is .Exact | .Auto { ends = .Some(terminates(x.den, base, deadline)?) }
+    if style is .ImproperFraction | .MixedFraction || (style is .Exact && ends == .Some(false)) {
+        let text = fraction_text(x.num, x.den, base, term, !(style is .ImproperFraction), deadline)?
+        return Exact { value: if parens { "$minus($text)" } else { "$minus$text" }, exact: true }
+    }
+
+    let (whole, rest) = x.num.divmod(x.den, deadline)?
+    let whole_text = uint_text(whole, base, sf, deadline)?
+    let limit: Limit = match style {
+        .ExactFloat | .Exact => .All
+        .Auto => if ends == .Some(true) { .All } else { .Places(10) }
+        .DecimalPlaces(n) => .Places(n)
+        .SignificantFigures(n) => {
+            let used = whole_text.value.len()
+            if used > n { .Cut(0) } else if whole.is_zero() { .PlacesAfterZeros(n - used + 1) } else { .Places(n - used) }
+        }
+        _ => .Places(10)
+    }
+    let int_text = "${base.prefix()}${whole_text.value}"
+    if limit is .All && ends is .None { ends = .Some(terminates(x.den, base, deadline)?) }
+    let digits = if limit is .All && ends == .Some(false) {
+        Exact { value: "$int_text.${recurring_digits(move rest, x.den, base, deadline)?}", exact: true }
+    } else {
+        let d = fixed_digits(move rest, x.den, base, limit, int_text, deadline)?
+        // No minus sign when everything printed is zero.
+        if d.all_zero && whole.is_zero() { minus = "" }
+        move d.text
+    }
+    let out = "$minus${digits.value}"
+    if spaced { out.push(" ") }
+    out.push(term)
+    Exact { value: move out, exact: whole_text.exact && digits.exact }
+}
+
+/// Whether `1/den` has finitely many digits in `base`.
+priv fn terminates(den: BigUint, base: Base, deadline: u64) -> bool fails { Err } {
+    let b: BigUint = .Small(base.n)
+    let d = den.clone()
+    while !d.is_one() {
+        let g = d.gcd(b, deadline)?
+        if g.is_one() { return false }
+        d = d.div(g, deadline)?
+    }
+    true
+}
+
+priv fn fraction_text(num: BigUint, den: BigUint, base: Base, term: str, mixed: bool, deadline: u64) -> str fails { Err } {
+    let prefix = base.prefix()
+    let bottom = "$prefix${den.digits(base.n, deadline)?}"
+    let top = num.clone()
+    let whole: BigUint = .Small(0)
+    if mixed {
+        let (q, r) = num.divmod(den, deadline)?
+        whole = move q
+        top = move r
+    }
+    let has_whole = !whole.is_zero()
+    if term.len() > 0 && !has_whole && !base.has_prefix() && top.is_one() { return "$term/$bottom" }
+    let gap: str = if term.len() > 0 && (base.n >= 19 || has_whole) { " " } else { "" }
+    let top_text = "$prefix${top.digits(base.n, deadline)?}"
+    if has_whole {
+        "$prefix${whole.digits(base.n, deadline)?} $top_text/$bottom$gap$term"
+    } else {
+        "$top_text$gap$term/$bottom"
+    }
+}
+
+priv fn next_digit(i: u64, num: BigUint, den: BigUint, base: Base, limit: Limit, deadline: u64) -> Step fails { Err } {
+    check(deadline)?
+    if num.is_zero() { return .End(false) }
+    if limit is .Cut(n) && n == i { return .End(false) }
+    if limit == Limit.Places(i) || limit == Limit.PlacesAfterZeros(i) {
+        return .End(num.mul(.Small(2), deadline)? >= den)
+    }
+    let (q, r) = num.mul(.Small(base.n), deadline)?.divmod(den, deadline)?
+    .Digit { rest: move r, digit: q.to_u64()? }
+}
+
+priv struct Fixed {
+    text: Exact<str>
+    all_zero: bool
+}
+
+/// `int_text` followed by the digits of `num / den` (below one), without trailing zeros.
+priv fn fixed_digits(move num: BigUint, den: BigUint, base: Base, limit: Limit, int_text: str, deadline: u64) -> Fixed fails { Err } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(int_text)
+    let skip_zeros = limit is .PlacesAfterZeros(_)
+    let zeros: u64 = 0
+    let i: u64 = 0
+    let point = false
+    let round_up = false
+    loop {
+        match move (next_digit(i, num, den, base, limit, deadline)?) {
+            .Digit { rest, digit } => {
+                num = move rest
+                if digit == 0 {
+                    zeros += 1
+                    if !(i == 0 && skip_zeros) { i += 1 }
+                } else {
+                    if !point {
+                        point = true
+                        out.push_byte('.')
+                    }
+                    for _ in 0..zeros { out.push_byte('0') }
+                    zeros = 0
+                    out.push_byte(DIGITS[digit])
+                    i += 1
+                }
+            }
+            .End(up) => {
+                round_up = up
+                break
+            }
+        }
+        continue
+    }
+    let v = std.bytes.Bytes.into_vec(move out)
+    if round_up { increment_last_digit(mut v, base) }
+    Fixed { text: Exact { value: v.to_str() ?? "", exact: num.is_zero() }, all_zero: !point }
+}
+
+/// Add one unit in the last printed place, carrying over the point up to a base prefix.
+priv fn increment_last_digit(mut v: Vec<u8>, base: Base) {
+    let i = v.len()
+    while i > 0 {
+        i -= 1
+        let c = v[i]
+        if c == '.' { continue }
+        let d = digit_value(c)
+        if d >= base.n {
+            let _ = try v.insert(i + 1, '1')
+            return
+        }
+        if d + 1 < base.n {
+            v[i] = DIGITS[d + 1]
+            return
+        }
+        v[i] = '0'
+    }
+    let _ = try v.insert(0, '1')
+}
+
+/// `3(142857)`: the digits of `num / den` with the repeating part in parentheses (Brent's cycle search).
+priv fn recurring_digits(move num: BigUint, den: BigUint, base: Base, deadline: u64) -> str fails { Err } {
+    let power: u64 = 1
+    let len: u64 = 1
+    let tortoise = num.clone()
+    let hare = after(num, den, base, deadline)?.0
+    while tortoise != hare {
+        if power == len {
+            tortoise = hare.clone()
+            power = power * 2
+            len = 0
+        }
+        hare = after(hare, den, base, deadline)?.0
+        len += 1
+    }
+    let digits: str = ""
+    tortoise = num.clone()
+    hare = move num
+    for _ in 0..len {
+        let (next, d) = after(hare, den, base, deadline)?
+        hare = move next
+        digits.push_byte(DIGITS[d])
+    }
+    let start: u64 = 0
+    while tortoise != hare {
+        tortoise = after(tortoise, den, base, deadline)?.0
+        let (next, d) = after(hare, den, base, deadline)?
+        hare = move next
+        digits.push_byte(DIGITS[d])
+        start += 1
+    }
+    "${digits[..start]}(${digits[start..start + len]})"
+}
+
+priv fn after(num: BigUint, den: BigUint, base: Base, deadline: u64) -> (BigUint, u64) fails { Err } {
+    check(deadline)?
+    let (q, r) = num.mul(.Small(base.n), deadline)?.divmod(den, deadline)?
+    (move r, q.to_u64()?)
+}

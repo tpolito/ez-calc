@@ -1,0 +1,219 @@
+/// The in-app reference: everything the engine supports, as data. The app's reference dialog and
+/// `ez-calc --reference` render it, and a test evaluates every example, so it can't drift from
+/// what the engine does.
+namespace engine
+
+pub enum Item {
+    /// Lines (separated by a newline), the result of each (empty: none), and a short explanation.
+    Example { expr: str, result: str, note: str }
+    /// Names fend accepts for a kind of unit, comma-separated.
+    Units { category: str, units: str }
+    Key { keys: str, action: str }
+}
+
+pub struct Section {
+    pub title: str
+    /// Introductory sentence (may be empty).
+    pub blurb: str
+    pub items: Vec<Item>
+}
+
+pub fn reference() -> Vec<Section> {
+    [
+        Section {
+            title: "Basics"
+            blurb: "Type a calculation on any line; its result appears at the end of the line."
+            items: [
+                .Example { expr: "2 + 3 * 4", result: "14", note: "usual precedence" },
+                .Example { expr: "(2 + 3) * 4", result: "20", note: "" },
+                .Example { expr: "10 / 4", result: "2.5", note: "" },
+                .Example { expr: "2 ^ 10", result: "1,024", note: "power" },
+                .Example { expr: "6 × 7", result: "42", note: "× and ÷ work too" },
+                .Example { expr: "84 ÷ 4", result: "21", note: "" },
+                .Example { expr: "2 x 3", result: "6", note: "x between numbers means times" },
+                .Example { expr: "1,234.5 + 1", result: "1,235.5", note: "thousands separators" },
+                .Example { expr: "1e3", result: "1,000", note: "scientific notation" },
+                .Example { expr: "5!", result: "120", note: "factorial" },
+                .Example { expr: "0xff to decimal", result: "255", note: "hex (0x) and binary (0b)" },
+                .Example { expr: "255 to hex", result: "ff", note: "" },
+                .Example { expr: "1/3 to fraction", result: "1/3", note: "" },
+                .Example { expr: "0.75 to fraction", result: "3/4", note: "" },
+                .Example { expr: "sqrt 2", result: "1.4142", note: "also cbrt, ln, log10, sin, cos, abs, round…" },
+                .Example { expr: "2 * pi", result: "6.2832", note: "constants pi and e" },
+                .Example { expr: "e ^ 2", result: "7.3891", note: "" },
+                .Example { expr: "10 / 3 to 2 dp", result: "3.33", note: "round to N decimal places" },
+            ]
+        },
+        Section {
+            title: "Percentages"
+            blurb: ""
+            items: [
+                .Example { expr: "20% of 85", result: "17", note: "" },
+                .Example { expr: "$$50 + 10%", result: "$$55.00", note: "add a percentage of the left side" },
+                .Example { expr: "$$50 - 10%", result: "$$45.00", note: "" },
+                .Example { expr: "20% off $$120", result: "$$96.00", note: "discount" },
+                .Example { expr: "15% on $$80", result: "$$92.00", note: "markup" },
+                .Example { expr: "85 * 20%", result: "17", note: "" },
+            ]
+        },
+        Section {
+            title: "Currency"
+            blurb: "US dollars ($$ or USD) work today. Other currencies (€ £ ¥, EUR, GBP…) are recognised but have no exchange rates yet, so their lines show no result until live rates land."
+            items: [
+                .Example { expr: "$$12.50 * 4", result: "$$50.00", note: "" },
+                .Example { expr: "10 USD + $$5", result: "$$15.00", note: "ISO code or symbol" },
+                .Example { expr: "$$25k", result: "$$25,000.00", note: "k = thousand" },
+                .Example { expr: "$$2.5m", result: "$$2,500,000.00", note: "m = million" },
+                .Example { expr: "$$1bn", result: "$$1,000,000,000.00", note: "bn = billion" },
+            ]
+        },
+        Section {
+            title: "Units & conversions"
+            blurb: "Convert with to, in or as. Units combine in arithmetic (km/h, m^2). These are common ones; fend knows many more."
+            items: [
+                .Example { expr: "5 km to miles", result: "3.1069 miles", note: "" },
+                .Example { expr: "6 feet in cm", result: "182.88 cm", note: "" },
+                .Example { expr: "70 kg as lb", result: "154.3236 lbs", note: "" },
+                .Example { expr: "12 in to cm", result: "30.48 cm", note: "a number followed by in means inches" },
+                .Example { expr: "100 °F to °C", result: "37.7778 °C", note: "" },
+                .Example { expr: "90 minutes to hours", result: "1.5 hours", note: "" },
+                .Example { expr: "60 mph to km/h", result: "96.5606 km / h", note: "" },
+                .Example { expr: "1 GiB to bytes", result: "1,073,741,824 bytes", note: "" },
+                .Example { expr: "1 acre to m^2", result: "4,046.8564 m^2", note: "" },
+                .Example { expr: "2 litres to cups", result: "8.4535 cups", note: "" },
+                .Units { category: "Length", units: "mm, cm, m, km, inch, ft, foot, yard, mile, nmi" },
+                .Units { category: "Mass", units: "mg, g, kg, tonne, oz, lb, stone" },
+                .Units { category: "Volume", units: "ml, l, litre, tsp, tbsp, cup, floz, pint, quart, gallon" },
+                .Units { category: "Temperature", units: "°C, °F, K, celsius, fahrenheit, kelvin" },
+                .Units { category: "Time", units: "ms, s, sec, min, minute, hour, h, day, week, month, year" },
+                .Units { category: "Speed", units: "m/s, km/h, kph, mph, knot" },
+                .Units { category: "Data", units: "bit, byte, B, kB, MB, GB, TB, KiB, MiB, GiB" },
+                .Units { category: "Area", units: "m^2, km^2, ft^2, sqft, acre, hectare" },
+            ]
+        },
+        Section {
+            title: "Variables & references"
+            blurb: "sum and total add up the values of the current block; a blank line or a # header starts a new block."
+            items: [
+                .Example { expr: "rent = $$1,200\nrent / 2", result: "$$1,200.00\n$$600.00", note: "name = value" },
+                .Example { expr: "10\nprev * 2\nans + 1", result: "10\n20\n21", note: "prev / ans: the previous result" },
+                .Example { expr: "10\n20\nsum\n\n5\ntotal", result: "10\n20\n30\n\n5\n5", note: "per block" },
+                .Example { expr: "100\n50\nline1 + line2\nline 1 * 2", result: "100\n50\n150\n200", note: "the result of line N" },
+            ]
+        },
+        Section {
+            title: "Notes & labels"
+            blurb: "Lines that aren't calculations are ignored, so a sheet can be prose with numbers in it."
+            items: [
+                .Example { expr: "# Trip budget", result: "", note: "header (also resets sum)" },
+                .Example { expr: "// just a comment", result: "", note: "comment line" },
+                .Example { expr: "2 + 2 // four", result: "4", note: "trailing comment" },
+                .Example { expr: "Hotel: $$480", result: "$$480.00", note: "label: value" },
+                .Example { expr: "$$10 for lunch + 15% tip", result: "$$11.50", note: "filler words are skipped" },
+                .Example { expr: "Remember to book the train", result: "", note: "prose is ignored" },
+            ]
+        },
+        Section {
+            title: "Keyboard"
+            blurb: ""
+            items: [
+                .Key { keys: "Click a result", action: "Copy it to the clipboard" },
+                .Key { keys: "Ctrl/Cmd + ,", action: "Settings" },
+                .Key { keys: "F1", action: "Open or close this reference" },
+                .Key { keys: "Esc", action: "Close this reference" },
+                .Key { keys: "Ctrl/Cmd + F", action: "Search" },
+                .Key { keys: "Ctrl+Z, Ctrl+Y", action: "Undo, redo (Cmd+Z, Cmd+Shift+Z on macOS)" },
+                .Key { keys: "Ctrl/Cmd + Q", action: "Quit" },
+            ]
+        },
+        Section {
+            title: "Vim mode"
+            blurb: "Enable in Settings. Counts work (3j, 2dw); the footer shows the mode."
+            items: [
+                .Key { keys: "Esc, Ctrl+[", action: "Normal mode" },
+                .Key { keys: "i a I A o O", action: "Insert mode" },
+                .Key { keys: "v V", action: "Visual / visual line" },
+                .Key { keys: "h j k l w b e W B E", action: "Move" },
+                .Key { keys: "0 ^ $$ gg G + -", action: "Line start/end, first/last line" },
+                .Key { keys: "d c y + motion", action: "Delete / change / yank (dd cc yy, diw, caw…)" },
+                .Key { keys: "x X D C s S Y r", action: "Edit at the cursor" },
+                .Key { keys: "p P J", action: "Paste, join lines" },
+                .Key { keys: "u Ctrl+R", action: "Undo / redo" },
+                .Key { keys: "/ n N", action: "Search, next / previous match" },
+            ]
+        },
+    ]
+}
+
+priv fn width(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+priv fn widest(s: str) -> u64 {
+    let n: u64 = 0
+    for line in s.split("\n") { n = std.num.max(n, width(line)) }
+    n
+}
+
+priv fn pad(mut out: str, s: str, to: u64) {
+    out.push(s)
+    for _ in std.num.min(width(s), to)..to { out.push(" ") }
+}
+
+/// The reference as plain text (`ez-calc --reference`).
+pub fn reference_text() -> str {
+    let out: str = ""
+    for section in reference() {
+        if !out.is_empty() { out.push("\n") }
+        out.push("${section.title}\n${std.text.repeat("=", width(section.title))}\n")
+        if !section.blurb.is_empty() { out.push("${section.blurb}\n") }
+        let left: u64 = 0
+        let right: u64 = 0
+        for item in section.items {
+            match item {
+                .Example { expr, result, .. } => {
+                    left = std.num.max(left, widest(expr))
+                    right = std.num.max(right, widest(result))
+                }
+                .Units { category, .. } => left = std.num.max(left, width(category) + 1)
+                .Key { keys, .. } => left = std.num.max(left, width(keys))
+            }
+        }
+        for item in section.items {
+            match item {
+                .Example { expr, result, note } => {
+                    let lines = expr.split("\n")
+                    let results = result.split("\n")
+                    for n in 0..lines.len() {
+                        let row: str = "  "
+                        pad(mut row, lines[n], left)
+                        let explained = n + 1 == lines.len() && !note.is_empty()
+                        if !results[n].is_empty() {
+                            row.push("  │ ")
+                            pad(mut row, results[n], right)
+                        } else if explained {
+                            row.push("    ")
+                            pad(mut row, "", right)
+                        }
+                        if explained { row.push("  — $note") }
+                        out.push(row.trim_end())
+                        out.push("\n")
+                    }
+                }
+                .Units { category, units } => {
+                    out.push("  ")
+                    pad(mut out, "$category:", left)
+                    out.push("  $units\n")
+                }
+                .Key { keys, action } => {
+                    out.push("  ")
+                    pad(mut out, keys, left)
+                    out.push("  $action\n")
+                }
+            }
+        }
+    }
+    out
+}

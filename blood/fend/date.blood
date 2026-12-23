@@ -1,0 +1,145 @@
+namespace fend
+
+/// A calendar date; years before 1 are negative and there is no year 0.
+@derive(Copy, Eq)
+pub struct Date {
+    year: i64
+    /// 1 to 12.
+    month: u64
+    day: u64
+}
+
+pub const MONTHS: [str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November",
+    "December",
+]
+pub const WEEKDAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+priv fn is_leap(year: i64) -> bool { year % 400 == 0 || (year % 100 != 0 && year % 4 == 0) }
+
+priv fn month_days(year: i64, month: u64) -> u64 {
+    match month {
+        2 => if is_leap(year) { 29 } else { 28 }
+        4 | 6 | 9 | 11 => 30
+        _ => 31
+    }
+}
+
+priv fn year_after(y: i64) -> i64 { if y == -1 { 1 } else { y + 1 } }
+
+priv fn year_before(y: i64) -> i64 { if y == 1 { -1 } else { y - 1 } }
+
+pub fn Date.next(d: Date) -> Date {
+    if d.day < month_days(d.year, d.month) { return Date { day: d.day + 1, ..d } }
+    if d.month == 12 { return Date { year: year_after(d.year), month: 1, day: 1 } }
+    Date { year: d.year, month: d.month + 1, day: 1 }
+}
+
+pub fn Date.prev(d: Date) -> Date {
+    if d.day > 1 { return Date { day: d.day - 1, ..d } }
+    if d.month == 1 { return Date { year: year_before(d.year), month: 12, day: 31 } }
+    Date { year: d.year, month: d.month - 1, day: month_days(d.year, d.month - 1) }
+}
+
+/// 0 is Sunday.
+pub fn Date.weekday(d: Date) -> u64 {
+    let y = d.year - 1
+    let first = (1 + 5 * (y % 4) + 4 * (y % 100) + 6 * (y % 400)) % 7
+    let common: [i64; 12] = [0, 3, 3, 6, 1, 4, 6, 2, 5, 0, 3, 5]
+    let leap: [i64; 12] = [0, 3, 4, 0, 2, 5, 0, 3, 6, 1, 4, 6]
+    let offset = if is_leap(d.year) { leap[d.month - 1] } else { common[d.month - 1] }
+    let w = (first + offset + d.day.to_i64() - 1) % 7
+    (if w < 0 { w + 7 } else { w }).to_u64()
+}
+
+pub fn Date.text(d: Date) -> str {
+    let year = if d.year < 0 { "${-d.year} BC" } else { "${d.year}" }
+    "${WEEKDAYS[d.weekday()]}, ${d.day} ${MONTHS[d.month - 1]} $year"
+}
+
+/// `YYYY-MM-DD`, from the year 1000 on.
+pub fn Date.parse(s: str) -> Date fails { Err } {
+    let parts = s.trim().split("-")
+    if parts.len() == 3 {
+        let year = date_part(parts[0])
+        let month = date_part(parts[1])
+        let day = date_part(parts[2])
+        if year >= 1000 && !parts[0].starts_with("0") && month >= 1 && month <= 12 && day >= 1
+            && day <= month_days(year.to_i64(), month) {
+            return Date { year: year.to_i64(), month, day }
+        }
+    }
+    fail .Msg("failed to convert '$s' to a date")
+}
+
+/// Zero unless `s` is all digits and fits 31 bits.
+priv fn date_part(s: str) -> u64 {
+    let b: [u8] = s
+    for c in b { if c < '0' || c > '9' { return 0 } }
+    let n = std.num.parse_u64(s) ?? 0
+    if n > 2147483647 { 0 } else { n }
+}
+
+/// `n` months earlier.
+priv fn Date.months_before(d: Date, n: u64, deadline: u64) -> Date fails { Err } {
+    let out = d
+    let left = n
+    while left > 0 {
+        if left % 4096 == 0 { check(deadline)? }
+        if left >= 12 {
+            out.year = year_before(out.year)
+            left -= 12
+            continue
+        }
+        if out.month == 1 {
+            out.month = 12
+            out.year = year_before(out.year)
+        } else {
+            out.month -= 1
+        }
+        left -= 1
+    }
+    if out.day > month_days(out.year, out.month) {
+        let before = Date { day: month_days(out.year, out.month), ..out }
+        let after = before.next()
+        fail .Msg("${MONTHS[out.month - 1]} ${out.day}, ${out.year} does not exist, did you mean ${before.text()} or ${after.text()}?")
+    }
+    out
+}
+
+priv fn Date.shift_days(d: Date, n: u64, back: bool, deadline: u64) -> Date fails { Err } {
+    let out = d
+    for i in 0..n {
+        if i % 4096 == 0 { check(deadline)? }
+        out = if back { out.prev() } else { out.next() }
+    }
+    out
+}
+
+/// The count and name of a plain `n days`-like number.
+priv fn duration(n: Number, deadline: u64) -> (u64, str) fails { Err } {
+    if n.unit.len() != 1 || !n.unit[0].exp.equals_int(1, deadline)? || !n.unit[0].unit.prefix.is_empty() {
+        fail .Msg("expected a number")
+    }
+    let name = n.unit[0].unit.singular.clone()
+    if !(name == "day" || name == "week" || name == "month" || name == "year") { fail .Msg("expected a number") }
+    if !n.exact { fail .Msg("cannot convert inexact number to integer") }
+    (n.value.one()?.to_u64(deadline)?, move name)
+}
+
+pub fn Date.add(d: Date, n: Number, deadline: u64) -> Date fails { Err } {
+    let (count, name) = duration(n, deadline)?
+    if name != "day" { fail .Msg("expected a number") }
+    d.shift_days(count, false, deadline)?
+}
+
+pub fn Date.sub(d: Date, n: Number, deadline: u64) -> Date fails { Err } {
+    let (count, name) = duration(n, deadline)?
+    if count > 1_000_000_000_000 { fail .Msg("value is too large") }
+    match name {
+        "day" => d.shift_days(count, true, deadline)?
+        "week" => d.shift_days(count * 7, true, deadline)?
+        "month" => d.months_before(count, deadline)?
+        _ => d.months_before(count * 12, deadline)?
+    }
+}

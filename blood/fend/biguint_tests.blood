@@ -1,0 +1,74 @@
+namespace fend
+
+priv fn dec(s: str) -> BigUint fails { Err } {
+    let out: BigUint = .Small(0)
+    let b: [u8] = s
+    for c in b { out = out.mul(.Small(10), NEVER)?.add(.Small((c - '0').to_u64())) }
+    out
+}
+
+test "decimal round trip and canonical form" {
+    for s in ["0", "7", "18446744073709551615", "18446744073709551616", "100000000000000000000000000000000000000000000000001"] {
+        assert dec(s)?.digits(10, NEVER)? == s
+    }
+    let big = dec("18446744073709551616")?
+    assert big.sub(.Small(1)) is .Small(_)
+}
+
+/// Deterministic LCG; the deadline clock keeps these tests off the property-test engine.
+priv fn rnd(mut state: u64, below: u64) -> u64 {
+    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (state >> 33) % below
+}
+
+priv fn rnd_big(mut state: u64, limbs: u64) -> BigUint fails { Err } {
+    let out: BigUint = .Small(1)
+    for _ in 0..limbs {
+        // All-ones and all-zeros limbs hit the quotient-correction paths.
+        let limb: u64 = match rnd(mut state, 4) {
+            0 => std.u64.MAX
+            1 => 0
+            _ => (rnd(mut state, 1 << 31) << 33) | rnd(mut state, 1 << 31)
+        }
+        out = out.shl(64)?.add(.Small(limb))
+    }
+    out
+}
+
+test "division undoes multiplication at every size" {
+    let state: u64 = 7
+    for i in 0u64..600 {
+        let a = rnd_big(mut state, rnd(mut state, if i % 20 == 0 { 300 } else { 8 }))?
+        let b = rnd_big(mut state, rnd(mut state, if i % 20 == 0 { 300 } else { 8 }))?
+        let rem = b.sub(.Small(1))
+        let (q, m) = a.mul(b, NEVER)?.add(rem).divmod(b, NEVER)?
+        assert q == a
+        assert m == rem
+    }
+}
+
+test "karatsuba agrees with schoolbook" {
+    let state: u64 = 11
+    for _ in 0u64..40 {
+        let a = rnd_big(mut state, 64 + rnd(mut state, 300))?
+        let b = rnd_big(mut state, 64 + rnd(mut state, 300))?
+        if a is .Large(v) && b is .Large(w) {
+            assert canon(mul_karatsuba(v, w, NEVER)?) == canon(mul_school(v, w))
+        }
+    }
+}
+
+test "gcd, roots, powers, factorials" {
+    let p = dec("1000000007")?.pow(.Small(9), NEVER)?
+    let a = p.mul(.Small(48), NEVER)?
+    let b = p.mul(.Small(180), NEVER)?
+    assert a.gcd(b, NEVER)? == p.mul(.Small(12), NEVER)?
+    let root = p.root_n(.Small(9), NEVER)?
+    assert root.exact && root.value == dec("1000000007")?
+    assert !p.add(.Small(1)).root_n(.Small(9), NEVER)?.exact
+    let n: BigUint = .Small(25)
+    assert n.factorial(NEVER)?.digits(10, NEVER)? == "15511210043330985984000000"
+    assert fibonacci(100, NEVER)?.digits(10, NEVER)? == "354224848179261915075"
+    let w: BigUint = .Small(1_002_345)
+    assert w.words(NEVER)? == "one million two thousand three hundred and forty-five"
+}

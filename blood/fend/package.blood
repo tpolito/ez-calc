@@ -1,0 +1,6 @@
+/// `fend`: the calculator core, a port of the parts of fend-core 1.5.9 that ez-calc reaches:
+/// exact rationals, complex numbers, dice, units, dates, lambdas and the expression language.
+Package {
+    name: "fend"
+    caps: []
+}

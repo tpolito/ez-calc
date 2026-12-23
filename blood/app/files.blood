@@ -1,0 +1,78 @@
+/// Where the pad and its settings live on disk; the same files the Rust version uses.
+namespace app
+
+@derive(Copy, Eq, Show)
+pub enum Appearance { System, Light, Dark }
+
+@derive(Eq)
+pub struct Settings {
+    pub appearance: Appearance = Appearance.System
+    /// `None`: the system's monospace font.
+    pub font_family: Option<str> = Option<str>.None
+    pub font_size: f64 = 15.0
+    pub line_numbers: bool = true
+    pub vim_mode: bool = false
+}
+
+pub const MIN_FONT: f64 = 8.0
+pub const MAX_FONT: f64 = 48.0
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let set = std.sys.Env.var(name) ?? ""
+    if set.is_empty() { fallback.clone() } else { set }
+}
+
+/// `~/.local/share/ez-calc/scratch.calc`, or in `~/Library/Application Support` on macOS.
+pub fn scratch_path() -> str needs { std.sys.Env } {
+    let home = env_or("HOME", ".")
+    let dir = if std.os.target() is .MacOs { "$home/Library/Application Support" } else { env_or("XDG_DATA_HOME", "$home/.local/share") }
+    "$dir/ez-calc/scratch.calc"
+}
+
+pub fn settings_path() -> str needs { std.sys.Env } {
+    let home = env_or("HOME", ".")
+    let dir = if std.os.target() is .MacOs { "$home/Library/Application Support" } else { env_or("XDG_CONFIG_HOME", "$home/.config") }
+    "$dir/ez-calc/settings.json"
+}
+
+/// Write a file, creating its directory; the old content stays until the new one is complete.
+pub fn save(path: str, text: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let done = try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !done { std.sys.Stdio.eprintln("ez-calc: failed to save $path") }
+    done
+}
+
+/// Anything missing or malformed keeps its default.
+pub fn Settings.parse(text: str) -> Settings {
+    let s = Settings {}
+    let json = std.json.decode_value_bytes(text, 32) ?? .Null
+    if json.get_view("appearance") is .Some(v) && v is .Str(a) {
+        s.appearance = if a == "light" { .Light } else if a == "dark" { .Dark } else { .System }
+    }
+    if json.get_view("font_family") is .Some(v) && v is .Str(f) { s.font_family = .Some(f.clone()) }
+    if json.get_view("font_size") is .Some(v) {
+        s.font_size = std.f64.clamp(std.num.parse_f64(std.json.encode(v)) ?? 15.0, MIN_FONT, MAX_FONT)
+    }
+    if json.get_view("line_numbers") is .Some(v) && v is .Bool(b) { s.line_numbers = b }
+    if json.get_view("vim_mode") is .Some(v) && v is .Bool(b) { s.vim_mode = b }
+    s
+}
+
+pub fn Settings.text(s: Settings) -> str {
+    let appearance: str = match s.appearance {
+        .System => "system"
+        .Light => "light"
+        .Dark => "dark"
+    }
+    let font = match s.font_family {
+        .Some(f) => std.json.encode(f)
+        .None => "null"
+    }
+    let size: str = ""
+    size.push_f64_shortest(s.font_size)
+    "{\n  \"appearance\": \"$appearance\",\n  \"font_family\": $font,\n  \"font_size\": $size,\n  \"line_numbers\": ${s.line_numbers},\n  \"vim_mode\": ${s.vim_mode}\n}"
+}

@@ -1,0 +1,80 @@
+namespace pad
+
+test "typing undoes word by word and redoes" {
+    let e = Editor.with_text("a\n")
+    e.move_to(1, false)
+    for c in ["b", "c", " ", "d"] { e.type_text(c) }
+    assert e.text == "abc d\n" && e.caret == 5
+    assert e.undo_last() && e.text == "abc\n"
+    assert e.undo_last() && e.text == "a\n" && e.caret == 1
+    assert !e.undo_last()
+    assert e.redo_last() && e.redo_last() && e.text == "abc d\n"
+    e.type_text("!")
+    assert !e.redo_last()
+    e.select(Range { from: 0, to: 3 }, true)
+    assert e.caret == 0 && e.selected() == "abc"
+    e.type_text("€")
+    assert e.text == "€ d!\n" && e.caret == 3
+    e.delete(.Left)
+    assert e.text == " d!\n"
+}
+
+test "caret movement" {
+    let e = Editor.with_text("one two\n\n  x")
+    e.step(.WordRight, false)
+    assert e.caret == 3
+    e.step(.WordRight, true)
+    assert e.selected() == " two"
+    e.step(.Left, false)
+    assert e.caret == 3 && !e.has_selection()
+    e.step(.LineEnd, false)
+    e.step(.Down(1), false)
+    assert e.caret == 8
+    // The column is remembered across the empty line.
+    e.step(.Down(1), false)
+    assert e.caret == 12
+    e.step(.LineStart, false)
+    assert e.caret == 11
+    e.step(.LineStart, false)
+    assert e.caret == 9
+    e.step(.Up(5), false)
+    assert e.caret == 0
+    e.select_word(5)
+    assert e.selected() == "two"
+    e.select_line(5)
+    assert e.selected() == "one two\n"
+}
+
+test "soft wrapping keeps offsets and cells in step" {
+    let e = Editor.with_text("alpha beta gamma\nx\nabcdefghijkl")
+    e.wrap(7)
+    let rows: Vec<u64> = [0, 3, 4, 6]
+    assert e.layout.rows == rows
+    assert breaks(e.text, Range { from: 0, to: 16 }, 7) == [0, 6, 11]
+    assert e.layout.cell(e.text, 12) == Cell { row: 2, col: 1 }
+    assert e.layout.offset(e.text, Cell { row: 5, col: 2 }) == 28
+    assert e.layout.offset(e.text, Cell { row: 0, col: 99 }) == 5
+    let p: u64 = 0
+    while p < e.text.len() {
+        assert e.layout.offset(e.text, e.layout.cell(e.text, p)) == p
+        p = next_char(e.text, p)
+    }
+    e.move_to(1, false)
+    e.step(.Down(1), false)
+    assert e.caret == 7
+}
+
+test "wide characters take two columns" {
+    let e = Editor.with_text("日本 x")
+    assert e.layout.cell(e.text, 6) == Cell { row: 0, col: 4 }
+    assert e.layout.offset(e.text, Cell { row: 0, col: 2 }) == 3
+}
+
+test "search goes round and ignores case" {
+    let e = Editor.with_text("Rent a rent b RENT")
+    assert e.search("rent", false) && e.caret == 11
+    assert e.search("rent", false) && e.caret == 18
+    assert e.search("rent", false) && e.caret == 4
+    assert e.search("rent", true) && e.caret == 18
+    assert !e.search("zzz", false)
+}

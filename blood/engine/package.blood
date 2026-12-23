@@ -1,0 +1,10 @@
+/// `engine`: Soulver-style notepad calculations on top of `fend`. No UI and no I/O, so the
+/// desktop app, the CLI and the benchmarks share it.
+Package {
+    name: "engine"
+    caps: []
+    deps: [
+        Dep { name: "fend" }
+        Dep { name: "regex", source: .Blood }
+    ]
+}

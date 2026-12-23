@@ -1,0 +1,76 @@
+/// The ez-calc desktop app.
+namespace app
+
+/// Whether the desktop asks for dark windows; dark when it doesn't say.
+priv fn system_dark() -> bool needs { std.sys.Process } {
+    let answer = try {
+        if std.os.target() is .MacOs {
+            // Fails when the system is in light mode.
+            std.sys.run_argvs([["defaults", "read", "-g", "AppleInterfaceStyle"]], 1)?[0].stdout.contains("Dark")
+        } else {
+            !std.sys.run_argvs([["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"]], 1)?[0].stdout.contains("light")
+        }
+    } catch { std.sys.IoError { .. } => true }
+    answer
+}
+
+priv fn window(s: State) -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(760.0, 520.0), min: .Some(ui.app.Size.new(360.0, 200.0)) }
+        theme: s.theme()
+    }
+}
+
+/// Use the chosen monospace font; the system's own if it isn't installed.
+priv fn set_font(mut r: ui.app.Runner<ui.app.Main, Msg>, s: State) needs { ui.WindowHost } {
+    r.font(ui.FACE_MONO, s.settings.font_family.clone() ?? "monospace")
+}
+
+pub fn main() -> u8 { provide { ui.WindowHost, std.sys.Host } { run() } }
+
+priv fn run() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let scratch = scratch_path()
+    let settings_file = settings_path()
+    let text = std.sys.Fs.read_text(scratch) ?? ""
+    let settings = Settings.parse(std.sys.Fs.read_text(settings_file) ?? "")
+    let state = State.new(text, move settings, system_dark())
+
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    set_font(mut r, state)
+    let started = false
+    loop {
+        let running = r.next(
+            mut state,
+            { s, mut sh =>
+                sh.window_with(ui.app.MAIN, "ez-calc", window(s))
+                sh.on_change { w => .Resized { w: w.w, h: w.h } }
+            },
+            { _, s, mut v => draw(s, mut v) },
+            { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) },
+        )
+        if !started {
+            started = true
+            if !r.is_open(ui.app.MAIN) {
+                std.sys.Stdio.eprintln("ez-calc: can't open a window")
+                return 2
+            }
+            let _ = r.send(mut state, ui.app.MAIN, .CloseDialog, { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) })
+        }
+        let host = r.window_handle(ui.app.MAIN)
+        if state.todo.copy is .Some(copied) { let _ = ui.engine.host_clipboard_write(host, copied) }
+        if state.todo.paste {
+            if ui.engine.host_clipboard_read(host) is .Some(pasted) {
+                let _ = r.send(mut state, ui.app.MAIN, .Paste(pasted.clone()), { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) })
+            }
+        }
+        if state.todo.font { set_font(mut r, state) }
+        if state.todo.save_settings { let _ = save(settings_file, state.settings.text()) }
+        if state.todo.save_text || (!running && state.saved != state.rev) {
+            if save(scratch, state.ed.text) { state.saved = state.rev }
+        }
+        state.todo = Todo {}
+        if !running { return 0 }
+        continue
+    }
+}

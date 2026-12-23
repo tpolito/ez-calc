@@ -1,0 +1,58 @@
+/// ez-calc CLI: evaluate a sheet from a file or stdin and print results alongside.
+///
+///     ez-calc-cli budget.calc
+///     echo '$10 for lunch + 15% tip' | ez-calc-cli
+///     ez-calc-cli --reference
+namespace cli
+
+priv fn read_input(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if !path.is_empty() && path != "-" { return std.sys.Fs.read_text(path)? }
+    let input = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut input)? > 0 {}
+    input.to_str()?
+}
+
+priv fn width(s: str) -> u64 {
+    let n: u64 = 0
+    let b: [u8] = s
+    // Count characters: every byte that doesn't continue one.
+    for c in b { if (c & 0xc0) != 0x80 { n += 1 } }
+    n
+}
+
+/// The sheet with every value beside its line.
+pub fn render(text: str) -> std.bytes.Bytes {
+    let sheet = engine.Sheet.new()
+    let outputs = sheet.evaluate(text)
+    let lines = std.text.split_views(text, "\n")
+    let widest: u64 = 0
+    for line in lines { widest = std.num.max(widest, width(line)) }
+    let out = std.bytes.Bytes.new()
+    for i in 0..lines.len() {
+        out.push_str(lines[i])
+        if outputs[i].result is .Some(result) {
+            for _ in width(lines[i])..widest { out.push_byte(' ') }
+            out.push_str("  │ ")
+            out.push_str(result)
+        }
+        out.push_byte('\n')
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let arg: str = if args.len() > 0 { args[0].clone() } else { "" }
+    if arg == "--reference" {
+        std.sys.Stdio.write_out(engine.reference_text())?
+        return 0
+    }
+    let input: Option<str> = try { read_input(arg)? }
+    let .Some(text) = input else {
+        std.sys.Stdio.eprintln("ez-calc: can't read ${if arg.is_empty() { "standard input" } else { arg }}")
+        return 1
+    }
+    let end = if text.ends_with("\n") { text.len() - 1 } else { text.len() }
+    std.sys.Stdio.write_out(render(text[..end]))?
+    0
+}

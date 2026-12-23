@@ -1,0 +1,40 @@
+namespace fend
+
+@derive(Copy, Eq)
+pub enum Bitwise { And, Or, Xor, ShiftLeft, ShiftRight }
+
+@derive(Copy, Eq)
+pub enum Bop {
+    Plus
+    /// `6 feet 1 inch`
+    ImplicitPlus
+    Minus
+    Mul
+    Div
+    Mod
+    Pow
+    Bits(Bitwise)
+    Combination
+    Permutation
+}
+
+pub fn Bop.text(op: Bop) -> str {
+    match op {
+        .Plus => "+"
+        .ImplicitPlus => " "
+        .Minus => "-"
+        .Mul => "*"
+        .Div => "/"
+        .Mod => " mod "
+        .Pow => "^"
+        .Bits(b) => match b {
+            .And => "&"
+            .Or => "|"
+            .Xor => " xor "
+            .ShiftLeft => "<<"
+            .ShiftRight => ">>"
+        }
+        .Combination => "nCr"
+        .Permutation => "nPr"
+    }
+}

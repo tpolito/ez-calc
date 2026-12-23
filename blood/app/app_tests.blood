@@ -1,0 +1,177 @@
+namespace app
+
+/// The window without a window: real input events go through the UI's own routing into `update`.
+priv struct Bench {
+    s: State
+    w: ui.Scene<Msg>
+}
+
+priv fn open(text: str, vim: bool) -> Bench {
+    let s = State.new(text, Settings { vim_mode: vim }, true)
+    let w = ui.Scene.open<Msg>(256, 760.0, 520.0)
+    let b = Bench { s: move s, w: move w }
+    b.paint()
+    b.send(.Focus { id: editor_id() })
+    b
+}
+
+priv fn Bench.paint(mut b: Bench) {
+    let shell = ui.FakeShell {}
+    let _ = b.w.step_with(b.s, mut shell, ui.OutlineText {}, { s, mut v => draw(s, mut v) })
+}
+
+priv fn Bench.send(mut b: Bench, input: ui.Input) {
+    b.w.input_with(mut b.s, input, { s, mut v => draw(s, mut v) }) { mut s, move msg, move cmds =>
+        update(mut s, move msg, mut cmds)
+        move cmds
+    }
+    b.paint()
+}
+
+priv fn Bench.key(mut b: Bench, key: ui.KeyIn, mods: ui.Mods) { b.send(.Key { key, mods }) }
+
+priv fn Bench.ctrl(mut b: Bench, ch: u32) { b.key(.Char { ch }, ui.Mods { cmd: true }) }
+
+/// Text arrives as committed text, `<esc>`, `<cr>` and `<bs>` as keys.
+priv fn Bench.feed(mut b: Bench, keys: str) {
+    let at: u64 = 0
+    while at < keys.len() {
+        let end = keys.find_from(">", at) ?? 0
+        if keys.byte(at) == '<' && end > at {
+            match pad.piece(keys, at + 1, end) {
+                "esc" => b.key(.Escape, ui.Mods {})
+                "cr" => b.key(.Enter, ui.Mods {})
+                _ => b.key(.Backspace, ui.Mods {})
+            }
+            at = end + 1
+        } else {
+            let next = pad.next_char(keys, at)
+            b.send(.Commit { text: pad.piece(keys, at, next) })
+            at = next
+        }
+    }
+}
+
+test "typing recalculates and asks to save" {
+    let b = open("", false)
+    b.feed("rent = $$1,200<cr>rent / 2")
+    assert b.s.ed.text == "rent = $$1,200\nrent / 2"
+    assert b.s.outputs[1].result == .Some("$$600.00")
+    b.key(.Up, ui.Mods {})
+    b.key(.End, ui.Mods {})
+    b.feed("<bs><bs>00")
+    assert b.s.outputs[1].result == .Some("$$600.00")
+    b.ctrl('z')
+    b.ctrl('z')
+    b.ctrl('z')
+    assert b.s.ed.text == "rent = $$1,200\nrent / 2"
+    // Only the pause after the last change saves.
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut b.s, .SaveDue(b.s.rev - 1), mut cmds)
+    assert !b.s.todo.save_text
+    update(mut b.s, .SaveDue(b.s.rev), mut cmds)
+    assert b.s.todo.save_text
+}
+
+test "clipboard keys" {
+    let b = open("abc", false)
+    b.ctrl('a')
+    b.ctrl('x')
+    assert b.s.todo.copy == .Some("abc") && b.s.ed.text.is_empty()
+    b.ctrl('v')
+    assert b.s.todo.paste
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut b.s, .Paste("1 + 2\r\n3"), mut cmds)
+    assert b.s.ed.text == "1 + 2\n3" && b.s.outputs[0].result == .Some("3")
+}
+
+test "clicking a result copies it, clicking text moves the caret" {
+    let b = open("10 * 4\nabc def", false)
+    let m = b.s.m
+    let .Some(p) = b.s.pill(0, m) else { return }
+    b.send(.Down { x: p.at.x + 4.0, y: p.at.y + 4.0 })
+    b.send(.Up { x: p.at.x + 4.0, y: p.at.y + 4.0 })
+    assert b.s.todo.copy == .Some("40")
+    assert b.s.ed.caret == 0
+    let y = b.s.line_height() * 1.5 + 4.0
+    let x = b.s.gutter(m.cell) + 4.1 * m.cell
+    b.send(.Down { x, y })
+    assert b.s.ed.caret == 11
+    // Dragging selects.
+    b.send(.Move { x: x + 2.0 * m.cell, y })
+    b.send(.Up { x: x + 2.0 * m.cell, y })
+    assert b.s.ed.selected() == "de"
+}
+
+test "vim normal mode never types" {
+    let b = open("€10 × 3\nrent = 5\nsum", true)
+    b.feed("jw")
+    assert b.s.ed.caret == 16 && b.s.vim.mode == .Normal
+    b.feed("dw")
+    assert b.s.ed.text == "€10 × 3\nrent 5\nsum"
+    b.feed("u")
+    assert b.s.ed.text == "€10 × 3\nrent = 5\nsum"
+    b.ctrl('r')
+    assert b.s.ed.text == "€10 × 3\nrent 5\nsum"
+    b.feed("A + 1<esc>")
+    assert b.s.ed.text == "€10 × 3\nrent 5 + 1\nsum" && b.s.ed.caret == 20
+    b.feed("yyGp")
+    assert b.s.ed.text == "€10 × 3\nrent 5 + 1\nsum\nrent 5 + 1"
+    b.feed("ggox<cr>y<esc>")
+    assert b.s.ed.text == "€10 × 3\nx\ny\nrent 5 + 1\nsum\nrent 5 + 1"
+    b.feed("ggvlld")
+    assert b.s.ed.text == " × 3\nx\ny\nrent 5 + 1\nsum\nrent 5 + 1"
+    b.feed("<cr><bs>")
+    assert b.s.ed.text == " × 3\nx\ny\nrent 5 + 1\nsum\nrent 5 + 1"
+}
+
+test "dialogs toggle, never stack, and keep typing out of the pad" {
+    let b = open("1 + 1", true)
+    b.key(.F { n: 1 }, ui.Mods {})
+    assert b.s.dialog == .Reference
+    b.feed("x")
+    assert b.s.ed.text == "1 + 1"
+    b.ctrl(',')
+    assert b.s.dialog == .Reference
+    b.key(.F { n: 1 }, ui.Mods {})
+    assert b.s.dialog == .None
+    b.feed("x")
+    assert b.s.ed.text == " + 1"
+    b.ctrl(',')
+    assert b.s.dialog == .Settings
+    b.key(.Escape, ui.Mods {})
+    assert b.s.dialog == .None
+}
+
+test "search" {
+    let b = open("rent\nfood\nrent", false)
+    b.ctrl('f')
+    b.feed("ren")
+    assert b.s.ed.selected() == "ren" && b.s.ed.selection().from == 0
+    b.feed("<cr>")
+    assert b.s.ed.selection().from == 10
+    b.feed("<esc>")
+    assert b.s.search is .None && b.s.ed.text == "rent\nfood\nrent"
+}
+
+test "scrolling follows the caret and stops at the ends" {
+    let b = open(std.text.repeat("1 + 1\n", 5000), false)
+    b.key(.End, ui.Mods { cmd: true })
+    assert b.s.scroll > 100000.0
+    b.key(.Home, ui.Mods { cmd: true })
+    assert b.s.scroll == 0.0
+    b.send(.Wheel { x: 50.0, y: 50.0, dy: -500.0, precise: true })
+    assert b.s.scroll == 0.0
+    b.send(.Wheel { x: 50.0, y: 50.0, dy: 200.0, precise: true })
+    assert b.s.scroll == 200.0
+}
+
+test "settings survive a round trip and accept the Rust version's file" {
+    let s = Settings { appearance: .Dark, font_family: .Some("Fira \"Code\""), font_size: 17.0, line_numbers: false, vim_mode: true }
+    assert Settings.parse(s.text()) == s
+    let rust: str = "{\n  \"appearance\": \"light\",\n  \"font_family\": null,\n  \"font_size\": 18.0,\n  \"line_numbers\": true,\n  \"vim_mode\": true\n}"
+    assert Settings.parse(rust) == Settings { appearance: .Light, font_size: 18.0, vim_mode: true }
+    assert Settings.parse(rust).text() == rust
+    assert Settings.parse("not json") == Settings {}
+    assert Settings.parse("{\"vim_mode\": true}") == Settings { vim_mode: true }
+}

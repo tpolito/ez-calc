@@ -1,0 +1,285 @@
+namespace pad
+
+/// Editor simulation: text and selection, driven by the vim core the way the app drives it.
+/// Buffers are written with `|` marking the caret, or `[`…`]` around a selection.
+priv struct Sim {
+    vim: Vim = Vim {}
+    text: str
+    sel: Range
+    commands: Vec<Command> = []
+}
+
+priv fn sim(marked: str) -> Sim {
+    let at = marked.find("|") ?? 0
+    Sim { text: marked.replace("|", ""), sel: Range { from: at, to: at } }
+}
+
+/// `<esc>`, `<cr>`, `<C-r>`, `<left>`, `<right>` and `<bs>` are named keys.
+priv fn feed(mut s: Sim, keys: str) {
+    let at: u64 = 0
+    while at < keys.len() {
+        let key: Key = .Esc
+        let c = char_at(keys, at)
+        let end = keys.find_from(">", at) ?? 0
+        if c == '<' && end > at {
+            key = match piece(keys, at + 1, end) {
+                "cr" => .Char('\n')
+                "C-r" => .CtrlR
+                "left" | "bs" => .Char('h')
+                "right" => .Char('l')
+                _ => .Esc
+            }
+            at = end + 1
+        } else {
+            key = .Char(c)
+            at = next_char(keys, at)
+        }
+        let o = s.vim.handle(key, s.text, if s.vim.mode.is_visual() { s.sel.from } else { s.sel.to })
+        if !o.consumed {
+            let typed = std.text.from_scalar(if key is .Char(k) { k } else { 0 })
+            s.text = splice(s.text, s.sel, typed)
+            let p = s.sel.from + typed.len()
+            s.sel = Range { from: p, to: p }
+            continue
+        }
+        if o.edit is .Some(e) { s.text = splice(s.text, e.at, e.text) }
+        if o.command is .Some(k) { s.commands.push(k) }
+        assert o.selection.to <= s.text.len()
+        assert s.text.is_char_boundary(o.selection.from) && s.text.is_char_boundary(o.selection.to)
+        s.sel = o.selection
+    }
+}
+
+priv fn show(s: Sim) -> str {
+    let a = piece(s.text, 0, s.sel.from)
+    let b = piece(s.text, s.sel.from, s.sel.to)
+    let c = piece(s.text, s.sel.to, s.text.len())
+    if b.is_empty() { "$a|$c" } else { "$a[$b]$c" }
+}
+
+priv fn vim(marked: str, keys: str) -> str {
+    let s = sim(marked)
+    feed(mut s, keys)
+    show(s)
+}
+
+priv fn mode_after(marked: str, keys: str) -> Mode {
+    let s = sim(marked)
+    feed(mut s, keys)
+    s.vim.mode
+}
+
+/// Buffer, keys and resulting buffer: every case of the Rust version's tests.
+priv const VIM_CASES: [(str, str, str); 160] = [
+    ("ab|cd", "h", "a|bcd"),
+    ("ab|cd", "5h", "|abcd"),
+    ("a|bcd", "l", "ab|cd"),
+    ("a|bcd", "9l", "abc|d"),
+    ("a|b\ncd\nef", "2j", "ab\ncd\ne|f"),
+    ("ab\ncd\ne|f", "k", "ab\nc|d\nef"),
+    ("ab\ncd\ne|f", "j", "ab\ncd\ne|f"),
+    ("ab|cd", "<left><right><right>", "abc|d"),
+    ("abc|d\nx\nabcd", "jj", "abcd\nx\nabc|d"),
+    ("abc|d\n\nabcd", "j", "abcd\n|\nabcd"),
+    ("a|bcd\nxy\nabcd", "$$jj", "abcd\nxy\nabc|d"),
+    ("abc|d\nxy\nabcd", "jhj", "abcd\nxy\n|abcd"),
+    ("€€|€\nabc", "j", "€€€\nab|c"),
+    ("ab|c\n£€×", "j", "abc\n£€|×"),
+    ("|foo bar baz", "w", "foo |bar baz"),
+    ("|foo bar baz", "2w", "foo bar |baz"),
+    ("|foo.bar baz", "w", "foo|.bar baz"),
+    ("|foo.bar baz", "W", "foo.bar |baz"),
+    ("foo bar |baz", "b", "foo |bar baz"),
+    ("foo b|ar baz", "b", "foo |bar baz"),
+    ("foo.bar |baz", "B", "|foo.bar baz"),
+    ("|foo bar", "e", "fo|o bar"),
+    ("fo|o bar", "e", "foo ba|r"),
+    ("|a.b c", "E", "a.|b c"),
+    ("fo|o\n  bar", "w", "foo\n  |bar"),
+    ("fo|o\n\nbar", "w", "foo\n|\nbar"),
+    ("foo\n\n|bar", "b", "foo\n|\nbar"),
+    ("foo\n  |bar", "b", "|foo\n  bar"),
+    ("foo |bar", "w", "foo ba|r"),
+    ("|€25 × 3", "w", "€|25 × 3"),
+    ("|€25 × 3", "ww", "€25 |× 3"),
+    ("€25 × |3", "b", "€25 |× 3"),
+    ("|£€ x", "e", "£|€ x"),
+    ("|£€ x", "W", "£€ |x"),
+    ("  ab|cd", "0", "|  abcd"),
+    ("  ab|cd", "^", "  |abcd"),
+    ("  |abcd", "$$", "  abc|d"),
+    ("|ab\ncd", "2$$", "ab\nc|d"),
+    ("a|b\n  cd", "<cr>", "ab\n  |cd"),
+    ("ab\n  c|d", "-", "|ab\n  cd"),
+    ("a\n b\nc|c", "gg", "|a\n b\ncc"),
+    ("|a\n b\ncc", "G", "a\n b\n|cc"),
+    ("|a\n b\ncc", "2G", "a\n |b\ncc"),
+    ("a\n b\nc|c", "2gg", "a\n |b\ncc"),
+    ("|a\n b\ncc", "99G", "a\n b\n|cc"),
+    ("|abcdefghijklmnop", "12l", "abcdefghijkl|mnop"),
+    ("abc|d", "0", "|abcd"),
+    ("|a b c d e f g h i j k l", "10w", "a b c d e f g h i j |k l"),
+    ("|foo bar baz", "dw", "|bar baz"),
+    ("|foo bar baz", "d2w", "|baz"),
+    ("|foo bar baz", "2dw", "|baz"),
+    ("foo |bar baz", "de", "foo | baz"),
+    ("foo bar |baz", "db", "foo |baz"),
+    ("foo b|ar baz", "d$$", "foo |b"),
+    ("foo b|ar baz", "D", "foo |b"),
+    ("foo b|ar baz", "d0", "|ar baz"),
+    ("ab|cd", "dl", "ab|d"),
+    ("abc|d", "dl", "ab|c"),
+    ("ab|cd", "dh", "a|cd"),
+    ("foo |bar\nbaz", "dw", "foo| \nbaz"),
+    ("foo |bar\n  baz", "d2w", "foo| "),
+    ("a\nb|b\nc", "dd", "a\n|c"),
+    ("a\nbb\nc|c", "dd", "a\n|bb"),
+    ("a|a", "dd", "|"),
+    ("a\n|b\nc\nd", "2dd", "a\n|d"),
+    ("a\n|b\nc\nd", "dj", "a\n|d"),
+    ("a\nb\n|c\nd", "dk", "a\n|d"),
+    ("a\n|b\nc", "dG", "|a"),
+    ("a\nb\n|c", "dgg", "|"),
+    ("x\n  |a b\ny", "cc", "x\n|\ny"),
+    ("|foo bar", "cwxy<esc>", "x|y bar"),
+    ("fo|o bar", "cwX<esc>", "fo|X bar"),
+    ("|foo bar baz", "c2wX<esc>", "|X baz"),
+    ("foo |bar baz", "C!<esc>", "foo |!"),
+    ("a|bc", "sX<esc>", "a|Xc"),
+    ("a|bc", "2sX<esc>", "a|X"),
+    ("  a|bc\nd", "Sz<esc>", "|z\nd"),
+    ("|ab", "ylp", "a|ab"),
+    ("|ab", "ylP", "|aab"),
+    ("|ab", "yl3p", "aaa|ab"),
+    ("|ab", "xp", "b|a"),
+    ("a|bc", "y$$", "a|bc"),
+    ("a\n|b\nc", "ddp", "a\nc\n|b"),
+    ("a\n|b\nc", "ddP", "a\n|b\nc"),
+    ("|a\nb", "yy2p", "a\n|a\na\nb"),
+    ("  x\n|y", "kyyjp", "  x\ny\n  |x"),
+    ("a\nb|b", "yyp", "a\nbb\n|bb"),
+    ("a\n|b\nc", "yk", "|a\nb\nc"),
+    ("a\n|b\nc", "2yy", "a\n|b\nc"),
+    ("a|bcd", "x", "a|cd"),
+    ("a|bcd", "2x", "a|d"),
+    ("a|bcd", "9x", "|a"),
+    ("ab|cd", "X", "a|cd"),
+    ("ab|cd", "5X", "|cd"),
+    ("a€|×b", "x", "a€|b"),
+    ("a€|×b", "X", "a|×b"),
+    ("foo b|ar baz", "diw", "foo | baz"),
+    ("foo b|ar baz", "daw", "foo |baz"),
+    ("foo bar b|az", "daw", "foo ba|r"),
+    ("foo b|ar baz", "ciwX<esc>", "foo |X baz"),
+    ("a.|b.c", "diW", "|"),
+    ("€|25 x", "diw", "€| x"),
+    ("a  |  b", "diw", "a|b"),
+    ("|a b c d", "d2aw", "|c d"),
+    ("a|bc", "rX", "a|Xc"),
+    ("a|bc", "2r€", "a€|€"),
+    ("a|bc", "3rX", "a|bc"),
+    ("a|×c", "r+", "a|+c"),
+    ("a|bc", "r<cr>", "a\n|c"),
+    ("a|b\n  cd\nef", "J", "ab| cd\nef"),
+    ("a|b\n  cd\nef", "3J", "ab cd| ef"),
+    ("a|b\n\ncd", "J", "a|b\ncd"),
+    ("ab \n|cd", "kJ", "ab |cd"),
+    ("a\nb|", "J", "a\n|b"),
+    ("f(|x\n)", "J", "f(x|)"),
+    ("ab|cd", "iX<esc>", "ab|Xcd"),
+    ("ab|cd", "aX<esc>", "abc|Xd"),
+    ("  ab|cd", "IX<esc>", "  |Xabcd"),
+    ("ab|cd", "AX<esc>", "abcd|X"),
+    ("a|b\nc", "oX<esc>", "ab\n|X\nc"),
+    ("a|b\nc", "OX<esc>", "|X\nab\nc"),
+    ("|", "oX<esc>", "\n|X"),
+    ("|", "aX<esc>", "|X"),
+    ("a\n|b", "i<esc>", "a\n|b"),
+    ("a|b", "q\tZ", "a|b"),
+    ("a|b", "dq", "a|b"),
+    ("a|b", "gqx", "|a"),
+    ("a|bcd", "v", "a[b]cd"),
+    ("a|bcd", "vl", "a[bc]d"),
+    ("a|bcd e", "vw", "a[bcd e]"),
+    ("ab|cd", "vh", "a[bc]d"),
+    ("a|b€d", "v2l", "a[b€d]"),
+    ("a|bcd", "vl<esc>", "ab|cd"),
+    ("a|bcd", "vlv", "ab|cd"),
+    ("a|b\ncd\nef", "V", "[ab\n]cd\nef"),
+    ("a|b\ncd\nef", "Vj", "[ab\ncd\n]ef"),
+    ("ab\ncd\ne|f", "Vk", "ab\n[cd\nef]"),
+    ("a|bcd", "vld", "a|d"),
+    ("a|bcd", "vlx", "a|d"),
+    ("ab|cd", "vhd", "a|d"),
+    ("a|bcd", "vlcX<esc>", "a|Xd"),
+    ("a\n|b\nc\nd", "Vjd", "a\n|d"),
+    ("a\nb|b\nc", "vD", "a\n|c"),
+    ("a|b\ncd\nef", "VjJ", "ab| cd\nef"),
+    ("a|bcd", "vlrX", "a|XXd"),
+    ("a|bcd", "vlo", "a[bc]d"),
+    ("a|bcd", "vloh", "[abc]d"),
+    ("foo b|ar baz", "viw", "foo [bar] baz"),
+    ("foo b|ar baz", "vaw", "foo [bar ]baz"),
+    ("|a\nb\nc", "yyjVp", "a\n|a\nc"),
+    ("|abcdef", "v3l", "[abcd]ef"),
+    ("|a\nb\nc\nd", "VG", "[a\nb\nc\nd]"),
+    ("a\nb\n|c", "vgg", "[a\nb\nc]"),
+    ("|€10 × 3 £", "x", "|10 × 3 £"),
+    ("|€10 × 3 £", "dw", "|10 × 3 £"),
+    ("|€10 × 3 £", "de", "| × 3 £"),
+    ("|€10 × 3 £", "$$x", "€10 × 3| "),
+    ("|€10 × 3 £", "wwdiw", "€10 | 3 £"),
+    ("|€10 × 3 £", "$$i¥<esc>", "€10 × 3 |¥£"),
+    ("×|×", "r€", "×|€"),
+]
+
+test "vim keys" {
+    let wrong: Vec<str> = []
+    for (buffer, keys, want) in VIM_CASES {
+        let got = vim(buffer, keys)
+        if got != want { wrong.push("$buffer + $keys => $got, not $want") }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}
+
+test "vim modes" {
+    assert mode_after("x\n  |a b\ny", "cc") == .Insert
+    assert mode_after("|foo", "cw") == .Insert
+    assert mode_after("|a", "i") == .Insert
+    assert mode_after("|a", "i<esc>") == .Normal
+    assert mode_after("a|b", "v") == .Visual
+    assert mode_after("a|b", "V") == .VisualLine
+    assert mode_after("a|b", "Vv") == .Visual
+}
+
+test "vim registers and commands" {
+    let s = sim("|foo bar")
+    feed(mut s, "yw")
+    assert s.vim.reg == "foo " && !s.vim.reg_lines
+    feed(mut s, "$$p")
+    assert show(s) == "foo barfoo| "
+
+    let lines = sim("on|e\ntwo")
+    feed(mut lines, "yy")
+    assert lines.vim.reg == "one\n" && lines.vim.reg_lines
+    feed(mut lines, "jp")
+    assert show(lines) == "one\ntwo\n|one"
+    feed(mut lines, "ggP")
+    assert show(lines) == "|one\none\ntwo\none"
+
+    // Visual p swaps the selection and the register.
+    let swap = sim("|foo bar")
+    feed(mut swap, "yiwwviwp")
+    assert show(swap) == "foo fo|o" && swap.vim.reg == "bar"
+
+    let commands = sim("a|b")
+    feed(mut commands, "u3u<C-r>/nN2n")
+    let want: Vec<Command> = [.Undo(1), .Undo(3), .Redo(1), .Search, .SearchNext(1), .SearchPrev(1), .SearchNext(2)]
+    assert commands.commands == want
+
+    let pending = sim("ab|c")
+    feed(mut pending, "2d")
+    assert pending.vim.pending() == "2d"
+    feed(mut pending, "<esc>w")
+    assert pending.vim.pending() == "" && show(pending) == "ab|c"
+}

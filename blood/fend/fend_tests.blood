@@ -1,0 +1,112 @@
+namespace fend
+
+/// `a; b` evaluates in one context, like lines of a session; failures become `! message`.
+priv fn calc(input: str) -> str {
+    let ctx = Context.new()
+    ctx.rates.insert("EUR", 0.5)
+    let r = try evaluate(input, mut ctx, NEVER)
+    match r {
+        .Ok(spans) => {
+            let out: str = ""
+            for s in spans { out.push(s.text) }
+            out
+        }
+        .Err(e) => "! ${e.text()}"
+    }
+}
+
+/// Input and expected output, taken from fend-core 1.5.9's own answers.
+priv const CASES: [(str, str); 60] = [
+    ("1 + 1", "2"),
+    ("2 + 3 * 4 ^ 2", "50"),
+    ("1,234.5 + 1", "1235.5"),
+    ("0.1 + 0.2", "0.3"),
+    ("1/3", "approx. 0.3333333333"),
+    ("2/3 to float", "0.(6)"),
+    ("1/7 to float", "0.(142857)"),
+    ("22/7 to mixed_fraction", "3 1/7"),
+    ("1 3/4", "1.75"),
+    ("0xff to decimal", "255"),
+    ("255 to hex", "ff"),
+    ("10 to base 3", "101"),
+    ("sqrt 2", "approx. 1.4142135624"),
+    ("sqrt 16", "4"),
+    ("cbrt 27", "3"),
+    ("5!", "120"),
+    ("2 * pi", "approx. 6.2831853072"),
+    ("pi to exact", "π"),
+    ("sin (pi/6)", "0.5"),
+    ("sin 30°", "approx. -0.988031625°"),
+    ("(1 + 2i) * (3 - i)", "5 + 5i"),
+    ("sqrt (-4)", "approx. 0 + 2i"),
+    ("20% of 85", "17"),
+    ("5% + 5%", "10%"),
+    ("5 km to miles", "approx. 3.1068559612 miles"),
+    ("6 feet in cm", "182.88 cm"),
+    ("100 °F to °C", "approx. 37.7777777778 °C"),
+    ("60 mph to km/h", "96.56064 km / h"),
+    ("5 kg * 9.81 m/s^2", "49.05 newtons"),
+    ("1 GiB to bytes", "1073741824 bytes"),
+    ("6 feet 1 inch to cm", "185.42 cm"),
+    ("5'10\" to cm", "177.8 cm"),
+    ("3 light years to km", "28382191417742.4 km"),
+    ("10 USD + 5 USD", "15 USD"),
+    ("10 USD to EUR", "5 EUR"),
+    ("1 kg + 1 m", "! cannot convert from m to kg: units 'meter' and 'kilogram' are incompatible"),
+    ("1 / 0", "! division by zero"),
+    ("lunch", "! unknown identifier 'lunch'"),
+    ("1 +* 2", "! unexpected input found"),
+    ("a = 5; a * 2", "10"),
+    ("f = x: x^2 + 1; f 3", "10"),
+    ("(\\x.\\y.x - y) 5 3", "2"),
+    ("sin + 1", "\\x.((sin x)+1)"),
+    ("2d6", "{ 2: 2.78%, 3: 5.56%, 4: 8.33%, 5: 11.11%, 6: 13.89%, 7: 16.67%, 8: 13.89%, 9: 11.11%, 10: 8.33%, 11: 5.56%, 12: 2.78% }"),
+    ("mean (2d6)", "7"),
+    ("@2024-02-28 + 2 days", "Friday, 1 March 2024"),
+    ("day_of_week of @2000-01-01", "Saturday"),
+    ("\"a\" + \"b\"", "ab"),
+    ("65 to char", "A"),
+    ("1999 to roman", "MCMXCIX"),
+    ("1234 to words", "one thousand two hundred and thirty-four"),
+    ("1.23456 to 2 dp", "approx. 1.23"),
+    ("123456 to 2 sf", "approx. 120000"),
+    ("5 nCr 2", "10"),
+    ("7 mod 4", "3"),
+    ("1 << 70", "1180591620717411303424"),
+    ("6 xor 3", "5"),
+    ("1e3 + 2e-1", "1000.2"),
+    ("3 == 3.0", "true"),
+    ("1 + 2) * 3", "9"),
+]
+
+test "answers match fend-core" {
+    let wrong: Vec<str> = []
+    for (input, want) in CASES {
+        let got = calc(input)
+        if got != want { wrong.push("$input => $got (want $want)") }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}
+
+test "a passed deadline interrupts" {
+    let ctx = Context.new()
+    assert (try evaluate("1 + 1", mut ctx, 1)) == .Err(.Interrupted)
+}
+
+test "a sum of many terms needs no stack" {
+    let terms: Vec<str> = []
+    for i in 0u64..50000 { terms.push("$i") }
+    assert calc(std.text.join(terms, " + ")) == "1249975000"
+    assert calc("1 + 2) * 3") == "9"
+    assert calc("x = 100 - 10 - 1; x / 5 / 2 * 3") == "26.7"
+}
+
+test "endless recursion and absurd nesting fail cleanly" {
+    let deep: str = "! expression is nested too deeply"
+    assert calc("f = x: f(x); f(1)") == deep
+    assert calc("${std.text.repeat("(", 5000)}1${std.text.repeat(")", 5000)}") == deep
+    assert calc("${std.text.repeat("-", 5000)}1") == deep
+    assert calc("1${std.text.repeat("^1", 5000)}") == deep
+    assert calc("${std.text.repeat("(", 100)}1${std.text.repeat(")", 100)}") == "1"
+    assert calc("sqrt sqrt sqrt sqrt 65536") == "2"
+}

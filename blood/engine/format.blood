@@ -1,0 +1,124 @@
+/// Turns fend results into compact display strings.
+namespace engine
+
+@derive(Copy, Eq)
+pub struct FormatOptions {
+    /// Decimal places shown; results are rounded and trailing zeros trimmed.
+    pub max_decimals: u64 = 4
+    /// Insert thousands separators.
+    pub thousands: bool = true
+}
+
+pub fn format_result(spans: Vec<fend.Span>, opts: FormatOptions) -> str {
+    let out: str = ""
+    for s in spans { if s.number { out.push(format_number(s.text, opts)) } else { out.push(s.text) } }
+    let shown: view str = out
+    if shown.starts_with("approx. ") { shown = shown[8..] }
+    currency(shown.trim(), opts)
+}
+
+/// An owned copy of `s[from..to]`.
+priv fn piece(s: str, from: u64, to: u64) -> str {
+    let part: view str = s[from..to]
+    part.to_owned()
+}
+
+priv fn parse_amount(s: str) -> f64 fails { std.Malformed } {
+    let plain: str = ""
+    let b: [u8] = s
+    for c in b {
+        if c >= 128 { fail std.Malformed { at: 0 } }
+        if c != ',' { plain.push_byte(c) }
+    }
+    std.num.parse_f64(plain)?
+}
+
+priv const SYMBOLS: [(str, str, u8); 4] = [(" USD", "$$", 2), (" EUR", "€", 2), (" GBP", "£", 2), (" JPY", "¥", 0)]
+
+/// `15 USD` becomes `$15.00`, `3.5 EUR` `€3.50`.
+priv fn currency(s: str, opts: FormatOptions) -> str {
+    let neg = s.starts_with("-")
+    let unsigned: view str = if neg { s[1..] } else { s }
+    for (code, symbol, places) in SYMBOLS {
+        let num: view str = if unsigned.ends_with(code) {
+            unsigned[..unsigned.len() - code.len()]
+        } else if unsigned.starts_with(symbol) {
+            unsigned[symbol.len()..]
+        } else { continue }
+        match try { parse_amount(num)? } {
+            .Ok(v) => {
+                let fixed: str = ""
+                fixed.push_f64_ties_even(std.f64.abs(v), places)
+                let sign: str = if neg != (v < 0.0) { "-" } else { "" }
+                return "$sign$symbol${group_thousands(fixed, opts)}"
+            }
+            .Err(_) => {}
+        }
+    }
+    s.clone()
+}
+
+/// Only plain decimal numbers change; hex, fractions and exponents stay as they are.
+pub fn format_number(s: str, opts: FormatOptions) -> str {
+    let neg = s.starts_with("-")
+    let body: view str = if neg { s[1..] } else { s }
+    if body.is_empty() { return s.clone() }
+    let b: [u8] = body
+    let zero = true
+    for c in b { if !((c >= '0' && c <= '9') || c == '.') { return s.clone() } }
+    let out = group_thousands(round_decimal(body, opts.max_decimals), opts)
+    let shown: [u8] = out
+    for c in shown { zero = zero && !(c >= '1' && c <= '9') }
+    if neg && !zero { "-$out" } else { out }
+}
+
+/// Round a non-negative decimal string to `places`, trimming trailing zeros.
+priv fn round_decimal(s: str, places: u64) -> str {
+    let point = s.find(".") ?? s.len()
+    let out: str = ""
+    if s.len() <= point + 1 + places {
+        out.push(if point == 0 { "0" } else { s[..point] })
+        if point < s.len() { out.push(s[point..]) }
+        return trim_zeros(out)
+    }
+    let digits: Vec<u8> = []
+    let b: [u8] = s
+    for i in 0..point { digits.push(b[i]) }
+    for i in 0..places { digits.push(b[point + 1 + i]) }
+    if b[point + 1 + places] >= '5' {
+        let i = digits.len()
+        while i > 0 && digits[i - 1] == '9' {
+            i -= 1
+            digits[i] = '0'
+        }
+        if i > 0 { digits[i - 1] += 1 } else { let _ = try digits.insert(0, '1') }
+    }
+    let split = digits.len() - places
+    if split == 0 { out.push("0") }
+    for i in 0..digits.len() {
+        if i == split { out.push(".") }
+        out.push_byte(digits[i])
+    }
+    trim_zeros(out)
+}
+
+/// Drop zeros at the end of a fraction, and the point if nothing is left after it.
+priv fn trim_zeros(s: str) -> str {
+    if !s.contains(".") { return s.clone() }
+    let end = s.len()
+    while s.byte(end - 1) == '0' { end -= 1 }
+    if s.byte(end - 1) == '.' { end -= 1 }
+    piece(s, 0, end)
+}
+
+priv fn group_thousands(s: str, opts: FormatOptions) -> str {
+    let int = s.find(".") ?? s.len()
+    if !opts.thousands || int <= 3 { return s.clone() }
+    let out = std.text.with_capacity(s.len() + int / 3)
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if i > 0 && i < int && (int - i) % 3 == 0 { out.push(",") }
+        out.push_byte(b[i])
+    }
+    out
+}

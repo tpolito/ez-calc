@@ -1,0 +1,179 @@
+namespace fend
+
+/// Built-in functions of one argument.
+@derive(Copy, Eq)
+pub enum Func {
+    Approximately, Abs, Sin, Cos, Tan, Asin, Acos, Atan, Sinh, Cosh, Tanh, Asinh, Acosh, Atanh, Ln, Log2, Log10
+    Base, Sample, Mean, Not, Conjugate, Real, Imag, Arg, Floor, Ceil, Round, Fibonacci, Print, Println
+}
+
+priv const FUNC_NAMES: [(str, Func); 31] = [
+    ("approximately", Func.Approximately), ("abs", Func.Abs), ("sin", Func.Sin), ("cos", Func.Cos), ("tan", Func.Tan),
+    ("asin", Func.Asin), ("acos", Func.Acos), ("atan", Func.Atan), ("sinh", Func.Sinh), ("cosh", Func.Cosh),
+    ("tanh", Func.Tanh), ("asinh", Func.Asinh), ("acosh", Func.Acosh), ("atanh", Func.Atanh), ("ln", Func.Ln),
+    ("log2", Func.Log2), ("log10", Func.Log10), ("base", Func.Base), ("sample", Func.Sample), ("mean", Func.Mean),
+    ("not", Func.Not), ("conjugate", Func.Conjugate), ("real", Func.Real), ("imag", Func.Imag), ("arg", Func.Arg),
+    ("floor", Func.Floor), ("ceil", Func.Ceil), ("round", Func.Round), ("fibonacci", Func.Fibonacci),
+    ("print", Func.Print), ("println", Func.Println),
+]
+priv const FUNC_ALIASES: [(str, Func); 9] = [
+    ("roll", Func.Sample), ("average", Func.Mean), ("re", Func.Real), ("Re", Func.Real), ("im", Func.Imag),
+    ("Im", Func.Imag), ("log", Func.Log10), ("fib", Func.Fibonacci), ("approx.", Func.Approximately),
+]
+
+pub fn Func.name(f: Func) -> str {
+    for (name, g) in FUNC_NAMES { if f == g { return name.clone() } }
+    ""
+}
+
+priv fn func_named(s: str) -> Option<Func> {
+    for (name, f) in FUNC_NAMES { if name == s { return .Some(f) } }
+    for (name, f) in FUNC_ALIASES { if name == s { return .Some(f) } }
+    .None
+}
+
+pub fn Func.inverse(f: Func) -> Func fails { Err } {
+    match f {
+        .Sin => .Asin
+        .Cos => .Acos
+        .Tan => .Atan
+        .Asin => .Sin
+        .Acos => .Cos
+        .Atan => .Tan
+        .Sinh => .Asinh
+        .Cosh => .Acosh
+        .Tanh => .Atanh
+        .Asinh => .Sinh
+        .Acosh => .Cosh
+        .Atanh => .Tanh
+        _ => fail .Msg("unable to invert function ${f.name()}")
+    }
+}
+
+pub enum Value {
+    Num(Number)
+    Func(Func)
+    Style(Style)
+    /// The words `dp` and `sf`, waiting for a number.
+    Dp
+    Sf
+    Base(Base)
+    Lambda { param: str, body: Expr, scope: Option<Box<Scope>> }
+    Object(Vec<(str, Value)>)
+    Str(str)
+    Bool(bool)
+    Unit
+    Month(u64)
+    Weekday(u64)
+    Date(Date)
+}
+
+/// A lambda argument, evaluated when used, in the scope of the call.
+pub struct Scope {
+    name: str
+    expr: Expr
+    scope: Option<Box<Scope>>
+    inner: Option<Box<Scope>>
+}
+
+/// A piece of output; only numbers are reformatted by the caller.
+@derive(Eq)
+pub struct Span {
+    pub text: str
+    pub number: bool = false
+}
+
+pub fn Value.type_name(v: Value) -> str {
+    match v {
+        .Num(_) => "number"
+        .Func(_) | .Lambda { .. } => "function"
+        .Style(_) => "formatting style"
+        .Dp => "decimal places"
+        .Sf => "significant figures"
+        .Base(_) => "base"
+        .Object(_) => "object"
+        .Str(_) => "string"
+        .Bool(_) => "bool"
+        .Unit => "()"
+        .Month(_) => "month"
+        .Weekday(_) => "day of week"
+        .Date(_) => "date"
+    }
+}
+
+pub fn Value.number(move v: Value) -> Number fails { Err } {
+    match move v {
+        .Num(n) => n
+        _ => fail .Msg("expected a number")
+    }
+}
+
+/// `==`: equal, or not comparable at all.
+pub fn Value.same(a: Value, b: Value, mut ctx: Context, deadline: u64) -> bool fails { Err } {
+    match a {
+        .Num(x) => if b is .Num(y) { x.cmp(y, deadline)? is .Some(.Equal) } else { false }
+        .Func(x) => b is .Func(y) && x == y
+        .Style(x) => b is .Style(y) && x == y
+        .Dp => b is .Dp
+        .Sf => b is .Sf
+        .Unit => b is .Unit
+        .Base(x) => b is .Base(y) && x == y
+        .Str(x) => b is .Str(y) && x == y
+        .Bool(x) => b is .Bool(y) && x == y
+        .Month(x) => b is .Month(y) && x == y
+        .Weekday(x) => b is .Weekday(y) && x == y
+        .Date(x) => b is .Date(y) && x == y
+        // Compared as written; fend walks both trees.
+        .Lambda { .. } => b is .Lambda { .. } && a.text(true, mut ctx, deadline)? == b.text(true, mut ctx, deadline)?
+        .Object(x) => {
+            if b is .Object(y) {
+                if x.len() != y.len() { return false }
+                for i in 0..x.len() {
+                    if x[i].0 != y[i].0 || !x[i].1.same(y[i].1, mut ctx, deadline)? { return false }
+                }
+                true
+            } else { false }
+        }
+    }
+}
+
+pub fn Value.text(v: Value, explicit_unit: bool, mut ctx: Context, deadline: u64) -> str fails { Err } {
+    let spans: Vec<Span> = []
+    v.spans(0, mut spans, explicit_unit, mut ctx, deadline)?
+    let out: str = ""
+    for s in spans { out.push(s.text) }
+    out
+}
+
+pub fn Value.spans(v: Value, indent: u64, mut spans: Vec<Span>, explicit_unit: bool, mut ctx: Context, deadline: u64) fails { Err } {
+    match v {
+        .Num(n) => n.clone().simplify(mut ctx, deadline)?.spans(mut spans, deadline)?
+        .Func(f) => spans.push(Span { text: f.name() })
+        .Style(s) => spans.push(Span { text: s.text() })
+        .Dp => spans.push(Span { text: "dp" })
+        .Sf => spans.push(Span { text: "sf" })
+        .Base(b) => {
+            spans.push(Span { text: "base " })
+            spans.push(Span { text: "${b.n}", number: true })
+        }
+        .Lambda { param, body, .. } => {
+            let text = body.text(mut ctx, deadline)?
+            spans.push(Span { text: if param.contains(".") { "$param:$text" } else { "\\$param.$text" } })
+        }
+        .Object(fields) => {
+            spans.push(Span { text: "{" })
+            for i in 0..fields.len() {
+                if i > 0 { spans.push(Span { text: "," }) }
+                spans.push(Span { text: "\n${std.text.repeat(" ", indent + 4)}${fields[i].0}: " })
+                fields[i].1.spans(indent + 4, mut spans, true, mut ctx, deadline)?
+            }
+            spans.push(Span { text: "\n}" })
+        }
+        .Str(s) => spans.push(Span { text: s.clone() })
+        .Unit => if explicit_unit { spans.push(Span { text: "()" }) }
+        .Bool(b) => spans.push(Span { text: if b { "true" } else { "false" } })
+        .Month(m) => spans.push(Span { text: MONTHS[m - 1] })
+        .Weekday(d) => spans.push(Span { text: WEEKDAYS[d] })
+        .Date(d) => spans.push(Span { text: d.text() })
+    }
+}

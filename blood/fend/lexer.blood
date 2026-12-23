@@ -1,0 +1,517 @@
+namespace fend
+
+@derive(Copy, Eq)
+pub enum Sym {
+    Open, Close, Add, Sub, Mul, Div, Mod, Pow, And, Or, Xor, To, Factorial, Colon, Backslash, Dot, Of, Shl, Shr
+    Semicolon, Assign, Equal, NotEqual, Combination, Permutation
+}
+
+pub fn Sym.text(s: Sym) -> str {
+    match s {
+        .Open => "("
+        .Close => ")"
+        .Add => "+"
+        .Sub => "-"
+        .Mul => "*"
+        .Div => "/"
+        .Mod => "mod"
+        .Pow => "^"
+        .And => "&"
+        .Or => "|"
+        .Xor => " xor "
+        .To => "to"
+        .Factorial => "!"
+        .Colon => ":"
+        .Backslash => "\""
+        .Dot => "."
+        .Of => "of"
+        .Shl => "<<"
+        .Shr => ">>"
+        .Semicolon => ";"
+        .Assign => "="
+        .Equal => "=="
+        .NotEqual => "!="
+        .Combination => "nCr"
+        .Permutation => "nPr"
+    }
+}
+
+pub enum Token {
+    Num(Number)
+    Ident(str)
+    Sym(Sym)
+    Str(str)
+    Date(Date)
+}
+
+/// Symbols allowed anywhere in a name, besides letters. Sorted.
+priv const IDENT_CHARS: [u32; 140] = [
+    0x24, 0x2c, 0x5f, 0xa2, 0xa3, 0xa5, 0xb0, 0xbc, 0xbd, 0xbe, 0xe3f, 0x20a1, 0x20a3, 0x20a4,
+    0x20a6, 0x20a7, 0x20a8, 0x20a9, 0x20aa, 0x20ab, 0x20ac, 0x20ad, 0x20ae, 0x20af, 0x20b1, 0x20ba, 0x2103, 0x2108,
+    0x2109, 0x2114, 0x2125, 0x2127, 0x2153, 0x2154, 0x2155, 0x2156, 0x2157, 0x2158, 0x2159, 0x215a, 0x215b, 0x215c,
+    0x215d, 0x215e, 0x3371, 0x3372, 0x3373, 0x3374, 0x3376, 0x3380, 0x3381, 0x3382, 0x3383, 0x3384, 0x3385, 0x3386,
+    0x3387, 0x3388, 0x3389, 0x338a, 0x338b, 0x338c, 0x338d, 0x338e, 0x338f, 0x3390, 0x3391, 0x3392, 0x3393, 0x3394,
+    0x3395, 0x3396, 0x3397, 0x3398, 0x3399, 0x339a, 0x339b, 0x339c, 0x339d, 0x339e, 0x339f, 0x33a0, 0x33a1, 0x33a2,
+    0x33a3, 0x33a4, 0x33a5, 0x33a6, 0x33a7, 0x33a8, 0x33a9, 0x33aa, 0x33ab, 0x33ac, 0x33ad, 0x33ae, 0x33af, 0x33b0,
+    0x33b1, 0x33b2, 0x33b3, 0x33b4, 0x33b5, 0x33b6, 0x33b7, 0x33b8, 0x33b9, 0x33ba, 0x33bb, 0x33bc, 0x33bd, 0x33be,
+    0x33bf, 0x33c0, 0x33c1, 0x33c3, 0x33c4, 0x33c5, 0x33c6, 0x33c8, 0x33c9, 0x33ca, 0x33cc, 0x33cf, 0x33d0, 0x33d3,
+    0x33d4, 0x33d5, 0x33d6, 0x33d7, 0x33d9, 0x33db, 0x33dc, 0x33dd, 0xfdfc, 0xfe69, 0xffe0, 0xffe1, 0xffe5, 0xffe6,
+]
+
+/// `%`, primes and `π` are names only on their own.
+priv fn stands_alone(c: u32) -> bool {
+    c == '%' || c == 0x2030 || c == 0x2031 || c == 0x2032 || c == 0x2033 || c == 0x2019 || c == 0x201d || c == 0x3c0
+}
+
+/// Whether `c` can follow `prev` in a name (`prev` 0: start one).
+priv fn in_ident(c: u32, prev: u32) -> bool {
+    if prev >= 'a' && prev <= 'z' && c >= 'a' && c <= 'z' { return true }
+    if c == 0x3bb { return false }
+    if stands_alone(c) { return prev == 0 }
+    if stands_alone(prev) { return false }
+    if c < 128 {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == ',' || c == '$' { return true }
+        return prev != 0 && prev != '$' && prev != 0xa3 && prev != 0xa5
+            && (c == '.' || c == '\'' || c == '"' || (c >= '0' && c <= '9'))
+    }
+    if std.text.is_alphabetic(std.text.Char(c)) { return true }
+    for x in IDENT_CHARS { if x == c { return true } }
+    false
+}
+
+@derive(Copy)
+priv struct Ch {
+    c: u32
+    len: u64
+}
+
+/// The character at `at`, 0 at the end.
+@inline
+priv fn char_at(s: str, at: u64) -> Ch {
+    if at >= s.len() { return Ch { c: 0, len: 0 } }
+    let b = s.byte(at)
+    if b < 128 { return Ch { c: b.to_u32(), len: 1 } }
+    let d = std.text.decode_char(s, at)
+    Ch { c: d.c, len: d.len }
+}
+
+priv fn byte_at(s: str, at: u64) -> u8 { if at < s.len() { s.byte(at) } else { 0 } }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Digits read into an integer.
+priv struct Digits {
+    value: BigUint
+    count: u64
+    end: u64
+}
+
+priv fn expected_digit(s: str, at: u64) -> Err {
+    if at >= s.len() { return .Msg("expected a character") }
+    .Msg("expected a digit, found '${std.text.from_scalar(char_at(s, at).c)}'")
+}
+
+/// One or more digits; `_` and `,` may separate them.
+priv fn digits(s: str, from: u64, base: Base, separators: bool, deadline: u64) -> Digits fails { Err } {
+    if digit_value(byte_at(s, from)) >= base.n { fail expected_digit(s, from) }
+    let value: BigUint = .Small(0)
+    let small: u64 = 0
+    let scale: u64 = 1
+    let count: u64 = 0
+    let at = from
+    loop {
+        let c = byte_at(s, at)
+        let sep = count > 0 && (c == '_' || c == ',')
+        if sep {
+            if !separators { fail .Msg("digit separators are not allowed") }
+            at += 1
+            c = byte_at(s, at)
+        }
+        let d = digit_value(c)
+        if d >= base.n {
+            if sep { fail .Msg("digit separators can only occur between digits") }
+            break
+        }
+        small = small * base.n + d
+        scale = scale * base.n
+        count += 1
+        at += 1
+        if scale > 100_000_000_000_000_000 {
+            check(deadline)?
+            value = value.mul(.Small(scale), deadline)?.add(.Small(small))
+            small = 0
+            scale = 1
+        }
+        continue
+    }
+    if value.is_zero() { return Digits { value: .Small(small), count, end: at } }
+    Digits { value: value.mul(.Small(scale), deadline)?.add(.Small(small)), count, end: at }
+}
+
+@derive(Copy)
+priv struct Prefix {
+    base: Base = DECIMAL
+    end: u64
+}
+
+/// `0x`, `0o`, `0b` or `N#`, if there is one.
+priv fn base_prefix(s: str, from: u64) -> Prefix {
+    let none = Prefix { end: from }
+    if byte_at(s, from) == '0' {
+        return match byte_at(s, from + 1) {
+            'x' => Prefix { base: HEX, end: from + 2 }
+            'o' => Prefix { base: Base { kind: .Octal, n: 8 }, end: from + 2 }
+            'b' => Prefix { base: Base { kind: .Binary, n: 2 }, end: from + 2 }
+            _ => none
+        }
+    }
+    let n: u64 = 0
+    let at = from
+    while at < from + 3 && is_digit(byte_at(s, at)) {
+        n = n * 10 + (s.byte(at) - '0').to_u64()
+        at += 1
+    }
+    if n < 2 || n > 36 || byte_at(s, at) != '#' { return none }
+    Prefix { base: Base { kind: .Custom, n }, end: at + 1 }
+}
+
+priv struct Read {
+    n: Number
+    end: u64
+}
+
+/// `u32`-sized decimal count of a dice expression.
+priv fn dice_count(n: BigUint) -> u64 fails { Err } {
+    if n is .Small(x) && x > 0 && x <= 4294967295 { return x }
+    fail .Msg("invalid dice syntax, try e.g. `4d6`")
+}
+
+priv fn superscript(c: u32) -> u64 {
+    match c {
+        0x2070 => 0
+        0xb9 => 1
+        0xb2 => 2
+        0xb3 => 3
+        _ => if c >= 0x2074 && c <= 0x2079 { (c - 0x2070).to_u64() } else { 10 }
+    }
+}
+
+priv fn number(s: str, from: u64, deadline: u64) -> Read fails { Err } {
+    let prefix = base_prefix(s, from)
+    let base = prefix.base
+    let at = prefix.end
+    let one_die = byte_at(s, at) == 'd' && base.n <= 10 && is_digit(byte_at(s, at + 1))
+    let r = BigRat.int(0)
+    let whole = true
+
+    if byte_at(s, at) != '.' && !one_die {
+        let d = digits(s, at, base, true, deadline)?
+        at = d.end
+        r = BigRat.of(move d.value)
+    }
+    if byte_at(s, at) == '.' {
+        whole = false
+        at += 1
+        let count: u64 = 0
+        let radix: BigUint = .Small(base.n)
+        if byte_at(s, at) != '(' {
+            let d = digits(s, at, base, true, deadline)?
+            at = d.end
+            count = d.count
+            let den = radix.pow(.Small(count), deadline)?
+            r = BigRat { num: r.num.mul(den, deadline)?.add(d.value), den: move den }
+        }
+        // Recurring digits: 0.1(6)
+        if byte_at(s, at) == '(' && digit_value(byte_at(s, at + 1)) < base.n {
+            let d = digits(s, at + 1, base, true, deadline)?
+            if byte_at(s, d.end) != ')' {
+                if d.end >= s.len() { fail .Msg("expected a character") }
+                fail .Msg("expected ')', found '${std.text.from_scalar(char_at(s, d.end).c)}'")
+            }
+            at = d.end + 1
+            let nines = radix.pow(.Small(d.count), deadline)?.sub(.Small(1))
+            let den = nines.mul(radix.pow(.Small(count), deadline)?, deadline)?
+            r = r.add(BigRat { num: move d.value, den: move den }, deadline)?
+        }
+    }
+
+    if whole && base.n <= 10 && byte_at(s, at) == 'd' && digit_value(byte_at(s, at + 1)) < base.n {
+        let count = if one_die { 1 } else { dice_count(r.num)? }
+        let faces = digits(s, at + 1, base, false, deadline)?
+        let die = Dist.die(count, dice_count(faces.value)?, deadline)?
+        return Read { n: Number { value: move die, base }, end: faces.end }
+    }
+
+    let e = byte_at(s, at)
+    if base.n <= 10 && (e == 'e' || e == 'E') {
+        let next = byte_at(s, at + 1)
+        if is_digit(next) || next == '+' || next == '-' {
+            let start = if is_digit(next) { at + 1 } else { at + 2 }
+            let d = digits(s, start, base, true, deadline)?
+            at = d.end
+            let radix: BigUint = .Small(base.n)
+            let scale = radix.pow(d.value, deadline)?
+            let factor = if next == '-' { BigRat { num: .Small(1), den: move scale } } else { BigRat.of(move scale) }
+            r = r.mul(factor, deadline)?
+        }
+    }
+
+    if base.n <= 10 && superscript(char_at(s, at).c) < 10 {
+        let exp: BigUint = .Small(0)
+        while superscript(char_at(s, at).c) < 10 {
+            let ch = char_at(s, at)
+            exp = exp.mul(.Small(10), deadline)?.add(.Small(superscript(ch.c)))
+            at += ch.len
+        }
+        r = r.pow(BigRat.of(move exp), deadline)?.value
+    }
+    Read { n: Number { value: Dist.of(Complex.of(Real.of(move r))), base }, end: at }
+}
+
+priv struct Text {
+    text: str
+    end: u64
+}
+
+priv fn hex_digit(c: u32) -> u64 { if c < 128 { digit_value(c.to_u8()) } else { 99 } }
+
+/// A quoted string starting at `from`, with escapes.
+priv fn quoted(s: str, from: u64) -> Text fails { Err } {
+    let quote = s.byte(from).to_u32()
+    let unterminated: str = "unterminated string literal"
+    let bad_unicode: str = "invalid Unicode escape sequence, expected e.g. \\u{7e}"
+    let out: str = ""
+    let at = from + 1
+    let skip_space = false
+    loop {
+        if at >= s.len() { fail .Msg(unterminated) }
+        let ch = char_at(s, at)
+        at += ch.len
+        if skip_space && (ch.c == ' ' || ch.c == '\t' || ch.c == '\n' || ch.c == '\r' || ch.c == 12) { continue }
+        skip_space = false
+        if ch.c == quote { break }
+        if ch.c != '\\' {
+            out.push_scalar(ch.c)
+            continue
+        }
+        if at >= s.len() { fail .Msg(unterminated) }
+        let esc = char_at(s, at)
+        at += esc.len
+        match esc.c {
+            '\\' | '"' | '\'' => out.push_scalar(esc.c)
+            'a' => out.push_scalar(7)
+            'b' => out.push_scalar(8)
+            'e' => out.push_scalar(27)
+            'f' => out.push_scalar(12)
+            'n' => out.push_scalar(10)
+            'r' => out.push_scalar(13)
+            't' => out.push_scalar(9)
+            'v' => out.push_scalar(11)
+            'x' => {
+                if at + 2 > s.len() { fail .Msg(unterminated) }
+                let hi = hex_digit(char_at(s, at).c)
+                let lo = hex_digit(char_at(s, at + 1).c)
+                if hi >= 8 || lo >= 16 { fail .Msg("expected an escape sequence between \\x00 and \\x7f") }
+                out.push_scalar((hi * 16 + lo).to_u32())
+                at += 2
+            }
+            'u' => {
+                if byte_at(s, at) != '{' { fail .Msg(if at >= s.len() { unterminated } else { bad_unicode }) }
+                at += 1
+                let n: u64 = 0
+                let start = at
+                while hex_digit(char_at(s, at).c) < 16 {
+                    n = n * 16 + hex_digit(char_at(s, at).c)
+                    if n > 0x10ffff { fail .Msg(bad_unicode) }
+                    at += 1
+                }
+                if at >= s.len() { fail .Msg(unterminated) }
+                if s.byte(at) != '}' || at == start || (n >= 0xd800 && n < 0xe000) { fail .Msg(bad_unicode) }
+                at += 1
+                out.push_scalar(n.to_u32())
+            }
+            'z' => skip_space = true
+            '^' => {
+                if at >= s.len() { fail .Msg(unterminated) }
+                let letter = char_at(s, at)
+                at += letter.len
+                let code = letter.c & 255
+                if code < 63 || code > 95 {
+                    fail .Msg("expected an uppercase letter, or one of @[\\]^_? (e.g. \\^H or \\^@)")
+                }
+                out.push_scalar(if code == '?' { 127 } else { code - 64 })
+            }
+            _ => fail .Msg("unknown escape sequence: \\${std.text.from_scalar(esc.c)}")
+        }
+        continue
+    }
+    Text { text: out, end: at }
+}
+
+priv fn keyword(word: str) -> Option<Sym> {
+    match word {
+        "to" | "as" | "in" => .Some(.To)
+        "per" => .Some(.Div)
+        "of" => .Some(.Of)
+        "mod" => .Some(.Mod)
+        "xor" | "XOR" => .Some(.Xor)
+        "and" | "AND" => .Some(.And)
+        "or" | "OR" => .Some(.Or)
+        "nCr" | "choose" => .Some(.Combination)
+        "nPr" | "permute" => .Some(.Permutation)
+        _ => .None
+    }
+}
+
+@derive(Copy)
+priv struct SymAt {
+    sym: Sym
+    end: u64
+}
+
+priv fn symbol(s: str, at: u64) -> SymAt fails { Err } {
+    let ch = char_at(s, at)
+    let end = at + ch.len
+    let next = byte_at(s, end)
+    let one: Sym = match ch.c {
+        '(' => .Open
+        ')' => .Close
+        '+' => .Add
+        '!' => if next == '=' { return SymAt { sym: .NotEqual, end: end + 1 } } else { .Factorial }
+        '-' | 0x2212 => .Sub
+        '*' | 0xd7 | 0x2715 => if next == '*' { return SymAt { sym: .Pow, end: end + 1 } } else { .Mul }
+        '/' | 0xf7 | 0x2215 => .Div
+        '^' => .Pow
+        '&' => .And
+        '|' => .Or
+        ':' => .Colon
+        '=' => {
+            if next == '>' { return SymAt { sym: .Colon, end: end + 1 } }
+            if next == '=' { return SymAt { sym: .Equal, end: end + 1 } }
+            .Assign
+        }
+        0x2260 => .NotEqual
+        '\\' | 0x3bb => .Backslash
+        '.' => .Dot
+        ';' => .Semicolon
+        _ => {
+            if ch.c == '<' && next == '<' { return SymAt { sym: .Shl, end: end + 1 } }
+            if ch.c == '<' && next == '>' { return SymAt { sym: .NotEqual, end: end + 1 } }
+            if ch.c == '>' && next == '>' { return SymAt { sym: .Shr, end: end + 1 } }
+            fail .Msg("unexpected character '${std.text.from_scalar(ch.c)}'")
+        }
+    }
+    SymAt { sym: one, end }
+}
+
+/// End of the name starting at `at`.
+priv fn ident_end(s: str, at: u64, dots: bool) -> u64 {
+    let ch = char_at(s, at)
+    let end = at + ch.len
+    let prev = ch.c
+    while end < s.len() {
+        let next = char_at(s, end)
+        if !in_ident(next.c, prev) || (next.c == '.' && !dots) { break }
+        prev = next.c
+        end += next.len
+    }
+    end
+}
+
+/// End of whitespace and `# …` comments.
+priv fn skip_blank(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() {
+        let next = byte_at(s, at + 1)
+        if s.byte(at) == '#' && (next == ' ' || next == '!') {
+            while at < s.len() && s.byte(at) != '\n' { at += 1 }
+            continue
+        }
+        let ch = char_at(s, at)
+        if !std.text.is_whitespace(std.text.Char(ch.c)) { break }
+        at += ch.len
+    }
+    at
+}
+
+priv fn owned(s: str, from: u64, to: u64) -> str {
+    let part: view str = s[from..to]
+    part.to_owned()
+}
+
+priv enum AfterBackslash { No, Backslash, Param }
+
+/// Tokens of `s`, with opening parentheses put in front for each closing one (fend's way of
+/// accepting `1 + 2) * 3`; surplus ones may stay open).
+priv fn lex(s: str, deadline: u64) -> Vec<Token> fails { Err } {
+    let closing: u64 = 0
+    let out: Vec<Token> = []
+    let lambda: AfterBackslash = .No
+    let unit_next = false
+    let at = skip_blank(s, 0)
+    while at < s.len() {
+        let ch = char_at(s, at)
+        let next = byte_at(s, at + ch.len)
+        let after_lambda = lambda
+        lambda = .No
+        let was_unit_next = unit_next
+        unit_next = false
+        if (ch.c >= '0' && ch.c <= '9') || (ch.c == '.' && after_lambda is .No) || (ch.c == 'd' && is_digit(next)) {
+            let r = number(s, at, deadline)?
+            at = r.end
+            out.push(.Num(move r.n))
+            unit_next = true
+        } else if (ch.c == '\'' || ch.c == '"') && was_unit_next {
+            // A unit such as 6' or 5'name
+            let end = at + 1
+            let first = char_at(s, end)
+            if first.c != 0 && std.text.is_alphabetic(std.text.Char(first.c)) { end = ident_end(s, end, true) }
+            out.push(.Ident(owned(s, at, end)))
+            at = end
+        } else if ch.c == '\'' || ch.c == '"' {
+            let q = quoted(s, at)?
+            at = q.end
+            out.push(.Str(move q.text))
+        } else if ch.c == '@' {
+            let end = at + 1
+            for part in 0u64..3 {
+                let start = end
+                while is_digit(byte_at(s, end)) { end += 1 }
+                if end == start || (part < 2 && byte_at(s, end) != '-') {
+                    fail .Msg("Expected a date literal, e.g. @1970-01-01")
+                }
+                if part < 2 { end += 1 }
+            }
+            out.push(.Date(Date.parse(s[at + 1..end])?))
+            at = end
+        } else if ch.c == '#' && next == '"' {
+            let end = s.find_from("\"#", at + 2) ?? s.len()
+            if end == s.len() { fail .Msg("unterminated string literal") }
+            out.push(.Str(owned(s, at + 2, end)))
+            at = end + 2
+        } else if in_ident(ch.c, 0) {
+            let end = ident_end(s, at, !(after_lambda is .Backslash))
+            let word: view str = s[at..end]
+            if keyword(word) is .Some(sym) {
+                out.push(.Sym(sym))
+                unit_next = sym is .To
+            } else {
+                out.push(.Ident(word.to_owned()))
+                if after_lambda is .Backslash { lambda = .Param }
+            }
+            at = end
+        } else {
+            let sym = symbol(s, at)?
+            at = sym.end
+            out.push(.Sym(sym.sym))
+            if sym.sym is .Backslash { lambda = .Backslash }
+            if sym.sym is .Close { closing += 1 }
+        }
+        at = skip_blank(s, at)
+    }
+    if closing == 0 { return out }
+    let all = Vec.with_capacity<Token>(out.len() + closing)
+    for _ in 0..closing { all.push(.Sym(.Open)) }
+    all.append_move(move out)
+    all
+}

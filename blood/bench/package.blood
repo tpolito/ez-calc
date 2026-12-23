@@ -1,0 +1,6 @@
+/// `bench`: compares this port with the Rust version, expression by expression and sheet by sheet.
+Package {
+    name: "bench"
+    entry: "bench.main"
+    deps: [Dep { name: "engine" }, Dep { name: "fend" }]
+}

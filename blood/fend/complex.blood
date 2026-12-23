@@ -1,0 +1,470 @@
+namespace fend
+
+/// A rational number, or a rational multiple of pi.
+pub struct Real {
+    pi: bool = false
+    r: BigRat
+}
+
+pub fn Real.int(n: u64) -> Real { Real { r: BigRat.int(n) } }
+
+pub fn Real.of(move r: BigRat) -> Real { Real { r } }
+
+priv fn exactly<T>(move value: T) -> Exact<T> { Exact { value, exact: true } }
+
+priv fn real_of(move r: Exact<BigRat>) -> Exact<Real> { Exact { exact: r.exact, value: Real.of(move r.value) } }
+
+pub fn Real.neg(move a: Real) -> Real {
+    a.r.neg = !a.r.neg
+    a
+}
+
+pub fn Real.is_zero(a: Real) -> bool { a.r.is_zero() }
+
+/// The number as a fraction. Pi becomes the 33rd convergent of its continued fraction, the
+/// last one whose parts fit 64 bits (off by less than 10^-37).
+pub fn Real.approximate(a: Real, deadline: u64) -> BigRat fails { Err } {
+    if !a.pi { return a.r.clone() }
+    let pi = BigRat { num: .Small(2_646_693_125_139_304_345), den: .Small(842_468_587_426_513_207) }
+    a.r.mul(pi, deadline)?
+}
+
+pub fn Real.cmp(a: Real, b: Real, deadline: u64) -> Ordering fails { Err } {
+    if a.pi == b.pi { return a.r.cmp(b.r, deadline)? }
+    a.approximate(deadline)?.cmp(b.approximate(deadline)?, deadline)?
+}
+
+priv fn Real.rational_or(a: Real, message: str) -> view BigRat from { a } fails { Err } {
+    if a.pi && !a.r.is_zero() { fail .Msg(message.clone()) }
+    a.r
+}
+
+pub fn Real.to_u64(a: Real, deadline: u64) -> u64 fails { Err } {
+    a.rational_or("number cannot be converted to an integer")?.to_u64(deadline)?
+}
+
+pub fn Real.to_i64(a: Real, deadline: u64) -> i64 fails { Err } {
+    a.rational_or("number cannot be converted to an integer")?.to_i64(deadline)?
+}
+
+pub fn Real.to_biguint(a: Real, deadline: u64) -> BigUint fails { Err } {
+    a.rational_or("number cannot be converted to an integer")?.to_biguint(deadline)?
+}
+
+/// The operand of an integer-only operation.
+pub fn Real.rational(a: Real) -> view BigRat from { a } fails { Err } {
+    if a.pi { fail .Msg("expected a rational number") }
+    a.r
+}
+
+priv fn half(neg: bool) -> Exact<Real> { exactly(Real.of(BigRat { neg, num: .Small(1), den: .Small(2) })) }
+
+priv fn whole(neg: bool, n: u64) -> Exact<Real> { exactly(Real.of(BigRat { neg, num: .Small(n) })) }
+
+/// `6x mod 12` when `x` pi is a multiple of 30°, for the angles with exact sines.
+priv fn twelfth(r: BigRat, deadline: u64) -> Option<u64> {
+    match try { r.mul(BigRat.int(6), deadline)?.to_u64(deadline)? } {
+        .Ok(n) => .Some(n % 12)
+        .Err(_) => .None
+    }
+}
+
+pub fn Real.sin(a: Real, deadline: u64) -> Exact<Real> fails { Err } {
+    if a.r.is_zero() { return whole(false, 0) }
+    if a.pi {
+        let mag = Real { pi: true, r: BigRat { neg: false, ..a.r.clone() } }
+        let exact: Option<Exact<Real>> = match twelfth(mag.r, deadline) {
+            .Some(0 | 6) => .Some(whole(false, 0))
+            .Some(1 | 5) => .Some(half(false))
+            .Some(3) => .Some(whole(false, 1))
+            .Some(7 | 11) => .Some(half(true))
+            .Some(9) => .Some(whole(true, 1))
+            _ => .None
+        }
+        if move exact is .Some(v) { return if a.r.neg { exact_neg(move v) } else { v } }
+    }
+    Exact { value: Real.of(a.approximate(deadline)?.float(.Sin, deadline)?), exact: false }
+}
+
+pub fn Real.cos(a: Real, deadline: u64) -> Exact<Real> fails { Err } {
+    if a.r.is_zero() { return whole(false, 1) }
+    if a.pi {
+        let mag = BigRat { neg: false, ..a.r.clone() }
+        match twelfth(mag, deadline) {
+            .Some(0) => return whole(false, 1)
+            .Some(2 | 10) => return half(false)
+            .Some(3 | 9) => return whole(false, 0)
+            .Some(4 | 8) => return half(true)
+            .Some(6) => return whole(true, 1)
+            _ => {}
+        }
+        return Exact { value: Real.of(Real { pi: true, r: move mag }.approximate(deadline)?.float(.Cos, deadline)?), exact: false }
+    }
+    Exact { value: Real.of(a.r.float(.Cos, deadline)?), exact: false }
+}
+
+pub fn Real.float(a: Real, f: Float, deadline: u64) -> Real fails { Err } {
+    Real.of(a.approximate(deadline)?.float(f, deadline)?)
+}
+
+pub fn Real.pow(a: Real, b: Real, deadline: u64) -> Exact<Real> fails { Err } {
+    if !b.pi && b.r.is_one() { return exactly(a.clone()) }
+    if !a.pi && a.r.is_one() { return whole(false, 1) }
+    if !a.pi && !b.pi { return real_of(a.r.pow(b.r, deadline)?) }
+    let r = real_of(a.approximate(deadline)?.pow(b.approximate(deadline)?, deadline)?)
+    r.exact = false
+    r
+}
+
+pub fn Real.format(a: Real, base: Base, style: Style, imag: bool, parens: bool, deadline: u64) -> Exact<str> fails { Err } {
+    let unit: str = if imag { "i" } else { "" }
+    if !a.pi { return a.r.format(base, style, unit, parens, deadline)? }
+    if style is .Exact && !a.r.is_zero() { return a.r.format(base, style, "π$unit", parens, deadline)? }
+    let shown: Style = if style is .Auto { .DecimalPlaces(10) } else { style }
+    let out = a.approximate(deadline)?.format(base, shown, unit, parens, deadline)?
+    out.exact = false
+    out
+}
+
+// ---- exactness-tracking arithmetic on reals ----
+
+priv fn exact_neg(move a: Exact<Real>) -> Exact<Real> {
+    a.value.r.neg = !a.value.r.neg
+    a
+}
+
+priv fn xadd(move a: Exact<Real>, move b: Exact<Real>, deadline: u64) -> Exact<Real> fails { Err } {
+    if a.exact && a.value.is_zero() { return b }
+    if b.exact && b.value.is_zero() { return a }
+    let exact = a.exact && b.exact
+    if a.value.pi == b.value.pi {
+        return Exact { value: Real { pi: a.value.pi, r: a.value.r.add(b.value.r, deadline)? }, exact }
+    }
+    Exact { value: Real.of(a.value.approximate(deadline)?.add(b.value.approximate(deadline)?, deadline)?), exact: false }
+}
+
+priv fn xmul(a: Real, a_exact: bool, b: Real, b_exact: bool, deadline: u64) -> Exact<Real> fails { Err } {
+    if a_exact && a.is_zero() { return exactly(a.clone()) }
+    if b_exact && b.is_zero() { return exactly(b.clone()) }
+    if a.pi && b.pi {
+        return Exact { value: Real { pi: true, r: a.r.mul(b.approximate(deadline)?, deadline)? }, exact: false }
+    }
+    Exact { value: Real { pi: a.pi || b.pi, r: a.r.mul(b.r, deadline)? }, exact: a_exact && b_exact }
+}
+
+priv fn xdiv(a: Real, a_exact: bool, b: Real, b_exact: bool, deadline: u64) -> Exact<Real> fails { Err } {
+    if b.is_zero() { fail .Msg("division by zero") }
+    if a_exact && a.is_zero() { return exactly(a.clone()) }
+    if !a.pi && b.pi {
+        return Exact { value: Real.of(a.r.div(b.approximate(deadline)?, deadline)?), exact: false }
+    }
+    Exact { value: Real { pi: a.pi && !b.pi, r: a.r.div(b.r, deadline)? }, exact: a_exact && b_exact }
+}
+
+// ---- Complex ----
+
+pub struct Complex {
+    re: Real
+    im: Real = Real { pi: false, r: BigRat { neg: false, num: BigUint.Small(0) } }
+}
+
+pub fn Complex.int(n: u64) -> Complex { Complex { re: Real.int(n) } }
+
+pub fn Complex.of(move re: Real) -> Complex { Complex { re } }
+
+pub fn Complex.i() -> Complex { Complex { re: Real.int(0), im: Real.int(1) } }
+
+pub fn Complex.pi() -> Complex { Complex { re: Real { pi: true, r: BigRat.int(1) } } }
+
+priv fn complex_of(move r: Exact<Real>) -> Exact<Complex> { Exact { exact: r.exact, value: Complex.of(move r.value) } }
+
+pub fn Complex.neg(move a: Complex) -> Complex {
+    a.re.r.neg = !a.re.r.neg
+    a.im.r.neg = !a.im.r.neg
+    a
+}
+
+pub fn Complex.is_real(a: Complex) -> bool { a.im.is_zero() }
+
+/// `None` unless both numbers are real.
+pub fn Complex.cmp(a: Complex, b: Complex, deadline: u64) -> Option<Ordering> fails { Err } {
+    if !a.is_real() || !b.is_real() { return .None }
+    .Some(a.re.cmp(b.re, deadline)?)
+}
+
+pub fn Complex.equals_int(a: Complex, n: u64, deadline: u64) -> bool fails { Err } {
+    if !a.is_real() { return false }
+    if n == 0 { return a.re.is_zero() }
+    a.re.cmp(Real.int(n), deadline)? is .Equal
+}
+
+pub fn Complex.to_u64(a: Complex, deadline: u64) -> u64 fails { Err } {
+    if !a.is_real() { fail .Msg("cannot convert complex number to integer") }
+    a.re.to_u64(deadline)?
+}
+
+pub fn Complex.to_i64(a: Complex, deadline: u64) -> i64 fails { Err } {
+    if !a.is_real() { fail .Msg("cannot convert complex number to integer") }
+    a.re.to_i64(deadline)?
+}
+
+/// The real part of a real number.
+pub fn Complex.real(a: Complex) -> view Real from { a } fails { Err } {
+    if !a.is_real() { fail .Msg("expected a real number") }
+    a.re
+}
+
+pub fn cadd(move a: Exact<Complex>, move b: Exact<Complex>, deadline: u64) -> Exact<Complex> fails { Err } {
+    let ax = a.exact
+    let bx = b.exact
+    let Complex { re: ar, im: ai } = move a.value
+    let Complex { re: br, im: bi } = move b.value
+    let re = xadd(Exact { value: move ar, exact: ax }, Exact { value: move br, exact: bx }, deadline)?
+    let im = xadd(Exact { value: move ai, exact: ax }, Exact { value: move bi, exact: bx }, deadline)?
+    let exact = re.exact && im.exact
+    Exact { value: Complex { re: move re.value, im: move im.value }, exact }
+}
+
+pub fn cmul(a: Exact<Complex>, b: Exact<Complex>, deadline: u64) -> Exact<Complex> fails { Err } {
+    let x = a.value
+    let y = b.value
+    let p1 = xmul(x.re, a.exact, y.re, b.exact, deadline)?
+    let p2 = xmul(x.im, a.exact, y.im, b.exact, deadline)?
+    let re = xadd(move p1, exact_neg(move p2), deadline)?
+    let p3 = xmul(x.re, a.exact, y.im, b.exact, deadline)?
+    let p4 = xmul(x.im, a.exact, y.re, b.exact, deadline)?
+    let im = xadd(move p3, move p4, deadline)?
+    let exact = re.exact && im.exact
+    Exact { value: Complex { re: move re.value, im: move im.value }, exact }
+}
+
+pub fn cdiv(a: Exact<Complex>, b: Exact<Complex>, deadline: u64) -> Exact<Complex> fails { Err } {
+    let n = a.value
+    let d = b.value
+    if a.exact && n.is_real() && b.exact && d.is_real() {
+        return complex_of(xdiv(n.re, true, d.re, true, deadline)?)
+    }
+    // (u + vi) / (x + yi) = ((ux + vy) + (vx - uy)i) / (x^2 + y^2)
+    let xx = xmul(d.re, b.exact, d.re, b.exact, deadline)?
+    let yy = xmul(d.im, b.exact, d.im, b.exact, deadline)?
+    let sum = xadd(move xx, move yy, deadline)?
+    let factor = xdiv(Real.int(1), true, sum.value, sum.exact, deadline)?
+    let ux = xmul(n.re, a.exact, d.re, b.exact, deadline)?
+    let vy = xmul(n.im, a.exact, d.im, b.exact, deadline)?
+    let re = xadd(move ux, move vy, deadline)?
+    let vx = xmul(n.im, a.exact, d.re, b.exact, deadline)?
+    let uy = xmul(n.re, a.exact, d.im, b.exact, deadline)?
+    let im = xadd(move vx, exact_neg(move uy), deadline)?
+    let exact = re.exact && im.exact
+    cmul(complex_of(move factor), Exact { value: Complex { re: move re.value, im: move im.value }, exact }, deadline)?
+}
+
+priv fn cneg(move a: Exact<Complex>) -> Exact<Complex> { Exact { exact: a.exact, value: Complex.neg(move a.value) } }
+
+/// Exactness of a two-step computation.
+priv fn also<T>(move a: Exact<T>, exact: bool) -> Exact<T> {
+    a.exact = a.exact && exact
+    a
+}
+
+pub fn Complex.exp(a: Complex, deadline: u64) -> Exact<Complex> fails { Err } {
+    // e^(a + bi) = e^a (cos b + i sin b)
+    let r = a.re.approximate(deadline)?.exp(deadline)?
+    let m = Real.of(move r.value)
+    let c = a.im.cos(deadline)?
+    let s = a.im.sin(deadline)?
+    let re = xmul(m, r.exact, c.value, c.exact, deadline)?
+    let im = xmul(m, r.exact, s.value, s.exact, deadline)?
+    Exact { value: Complex { re: move re.value, im: move im.value }, exact: r.exact }
+}
+
+priv fn Real.is_integer(a: Real) -> bool { !a.pi && a.r.is_integer() }
+
+pub fn Complex.pow(a: Complex, b: Complex, deadline: u64) -> Exact<Complex> fails { Err } {
+    if !b.re.is_integer() || !b.im.is_integer() { return a.frac_pow(b, deadline)? }
+    if a.is_real() && b.is_real() { return complex_of(a.re.pow(b.re, deadline)?) }
+    if a.re.is_zero() && b.is_real() {
+        if !b.re.r.neg { return pow_n(a, b.re.to_u64(deadline)?, deadline)? }
+        // fend panics on negative powers of i; this is the same formula as for the reals.
+        let pos = pow_n(a, Real.neg(b.re.clone()).to_u64(deadline)?, deadline)?
+        return cdiv(exactly(Complex.int(1)), pos, deadline)?
+    }
+    // z^w = e^(w ln z)
+    let e = cmul(a.ln(deadline)?, exactly(b.clone()), deadline)?
+    also(e.value.exp(deadline)?, e.exact)
+}
+
+priv fn pow_n(a: Complex, n: u64, deadline: u64) -> Exact<Complex> fails { Err } {
+    let result = exactly(Complex.int(1))
+    let base = exactly(a.clone())
+    let e = n
+    while e > 0 {
+        if e % 2 == 1 { result = cmul(result, base, deadline)? }
+        e = e >> 1
+        if e > 0 { base = cmul(base, base, deadline)? }
+    }
+    result
+}
+
+pub fn Complex.frac_pow(a: Complex, n: Complex, deadline: u64) -> Exact<Complex> fails { Err } {
+    if a.is_real() && n.is_real() && !a.re.r.is_neg() { return complex_of(a.re.pow(n.re, deadline)?) }
+    let e = cmul(a.ln(deadline)?, exactly(n.clone()), deadline)?
+    also(e.value.exp(deadline)?, e.exact)
+}
+
+pub fn Complex.abs(a: Complex, deadline: u64) -> Exact<Real> fails { Err } {
+    if a.is_real() { return exactly(Real { pi: a.re.pi, r: BigRat { neg: false, ..a.re.r.clone() } }) }
+    if a.re.is_zero() { return exactly(Real { pi: a.im.pi, r: BigRat { neg: false, ..a.im.r.clone() } }) }
+    let two = Real.int(2)
+    let sum = xadd(a.re.pow(two, deadline)?, a.im.pow(two, deadline)?, deadline)?
+    let r = real_of(sum.value.approximate(deadline)?.root_n(.Small(2), deadline)?)
+    also(move r, sum.exact && !sum.value.pi)
+}
+
+pub fn Complex.arg(a: Complex, deadline: u64) -> Exact<Complex> fails { Err } {
+    let r = a.im.approximate(deadline)?.atan2(a.re.approximate(deadline)?, deadline)?
+    Exact { value: Complex.of(Real.of(move r)), exact: false }
+}
+
+pub fn Complex.ln(a: Complex, deadline: u64) -> Exact<Complex> fails { Err } {
+    if a.is_real() && a.re.r.is_pos() { return complex_of(real_of(a.re.approximate(deadline)?.ln(deadline)?)) }
+    // ln z = ln |z| + i arg z
+    let abs = a.abs(deadline)?
+    let re = real_of(abs.value.approximate(deadline)?.ln(deadline)?)
+    let arg = a.arg(deadline)?
+    Exact { value: Complex { re: move re.value, im: move arg.value.re }, exact: false }
+}
+
+pub fn Complex.log(a: Complex, base: u64, deadline: u64) -> Complex fails { Err } {
+    if a.is_real() && a.re.r.is_pos() {
+        let r = a.re.approximate(deadline)?
+        return Complex.of(Real.of(if base == 2 { r.log2(deadline)? } else { r.log10(deadline)? }))
+    }
+    let q = cdiv(a.ln(deadline)?, Complex.int(base).ln(deadline)?, deadline)?
+    move q.value
+}
+
+/// Pairs `(re parts, im parts)` of the angle-sum formulas.
+priv fn from_products(a: Exact<Real>, b: Exact<Real>, c: Exact<Real>, d: Exact<Real>, minus: bool, deadline: u64) -> Exact<Complex> fails { Err } {
+    let re = xmul(a.value, a.exact, b.value, b.exact, deadline)?
+    let im = xmul(c.value, c.exact, d.value, d.exact, deadline)?
+    if minus { im = exact_neg(move im) }
+    let exact = re.exact && im.exact
+    Exact { value: Complex { re: move re.value, im: move im.value }, exact }
+}
+
+priv fn inexact(move value: Real) -> Exact<Real> { Exact { value, exact: false } }
+
+pub fn Complex.sin(a: Complex, deadline: u64) -> Exact<Complex> fails { Err } {
+    if a.is_real() { return complex_of(a.re.sin(deadline)?) }
+    let cosh = inexact(a.im.float(.Cosh, deadline)?)
+    let sinh = inexact(a.im.float(.Sinh, deadline)?)
+    from_products(a.re.sin(deadline)?, cosh, a.re.cos(deadline)?, sinh, false, deadline)?
+}
+
+pub fn Complex.cos(a: Complex, deadline: u64) -> Exact<Complex> fails { Err } {
+    if a.is_real() { return complex_of(a.re.cos(deadline)?) }
+    let cosh = inexact(a.im.float(.Cosh, deadline)?)
+    let sinh = inexact(a.im.float(.Sinh, deadline)?)
+    from_products(a.re.cos(deadline)?, cosh, a.re.sin(deadline)?, sinh, true, deadline)?
+}
+
+pub fn Complex.tan(a: Complex, deadline: u64) -> Exact<Complex> fails { Err } {
+    cdiv(a.sin(deadline)?, a.cos(deadline)?, deadline)?
+}
+
+/// `sqrt(z^2 + add)`, or `sqrt(add - z^2)` with `minus`.
+priv fn sqrt_of_square(z: Exact<Complex>, move add: Exact<Complex>, minus: bool, deadline: u64) -> Exact<Complex> fails { Err } {
+    let sq = cmul(z, z, deadline)?
+    let sum = cadd(if minus { cneg(move sq) } else { sq }, move add, deadline)?
+    also(sum.value.frac_pow(Complex.of(Real.of(BigRat { num: .Small(1), den: .Small(2) })), deadline)?, sum.exact)
+}
+
+priv fn cln(z: Exact<Complex>, deadline: u64) -> Exact<Complex> fails { Err } { also(z.value.ln(deadline)?, z.exact) }
+
+/// `ln(iz + sqrt(1 - z^2))`, for asin and acos off the real interval.
+priv fn asin_ln(a: Complex, deadline: u64) -> Exact<Complex> fails { Err } {
+    let z = exactly(a.clone())
+    let root = sqrt_of_square(z, exactly(Complex.int(1)), true, deadline)?
+    let iz = cmul(exactly(Complex.i()), z, deadline)?
+    cln(cadd(move iz, move root, deadline)?, deadline)?
+}
+
+/// `|re|` compared with 1.
+priv fn unit_cmp(a: Real, deadline: u64) -> Ordering fails { Err } {
+    Real { pi: a.pi, r: BigRat { neg: false, ..a.r.clone() } }.cmp(Real.int(1), deadline)?
+}
+
+/// The inverse and hyperbolic functions, on the reals where defined, otherwise by their complex formulas.
+pub fn Complex.float(a: Complex, f: Float, deadline: u64) -> Complex fails { Err } {
+    let on_reals = a.is_real() && match f {
+        .Asin | .Acos => !(unit_cmp(a.re, deadline)? is .Greater)
+        .Atanh => unit_cmp(a.re, deadline)? is .Less
+        .Acosh => !(a.re.cmp(Real.int(1), deadline)? is .Less)
+        _ => true
+    }
+    if on_reals { return Complex.of(a.re.float(f, deadline)?) }
+    let one = exactly(Complex.int(1))
+    let i = exactly(Complex.i())
+    let z = exactly(a.clone())
+    let out: Exact<Complex> = match f {
+        .Asin => cneg(cmul(asin_ln(a, deadline)?, i, deadline)?)
+        .Acos => {
+            let half_pi = cdiv(exactly(Complex.pi()), exactly(Complex.int(2)), deadline)?
+            cadd(move half_pi, cmul(asin_ln(a, deadline)?, i, deadline)?, deadline)?
+        }
+        .Atan => {
+            // i/2 (ln(1 - iz) - ln(1 + iz))
+            let half_i = cdiv(i, exactly(Complex.int(2)), deadline)?
+            let iz = cmul(z, i, deadline)?
+            let l1 = cln(cadd(cneg(iz.clone()), one.clone(), deadline)?, deadline)?
+            let l2 = cln(cadd(move iz, move one, deadline)?, deadline)?
+            cmul(half_i, cadd(move l1, cneg(move l2), deadline)?, deadline)?
+        }
+        .Sinh => {
+            let s = inexact(a.re.float(.Sinh, deadline)?)
+            let c = inexact(a.re.float(.Cosh, deadline)?)
+            from_products(s, a.im.cos(deadline)?, c, a.im.sin(deadline)?, false, deadline)?
+        }
+        .Cosh => {
+            let s = inexact(a.re.float(.Sinh, deadline)?)
+            let c = inexact(a.re.float(.Cosh, deadline)?)
+            from_products(c, a.im.cos(deadline)?, s, a.im.sin(deadline)?, false, deadline)?
+        }
+        .Tanh => cdiv(
+            Exact { value: a.float(.Sinh, deadline)?, exact: false },
+            Exact { value: a.float(.Cosh, deadline)?, exact: false },
+            deadline,
+        )?
+        .Asinh => cln(cadd(sqrt_of_square(z, move one, false, deadline)?, z.clone(), deadline)?, deadline)?
+        .Acosh => cln(cadd(sqrt_of_square(z, cneg(move one), false, deadline)?, z.clone(), deadline)?, deadline)?
+        .Atanh => {
+            // ln(sqrt(-(z + 1) / (z - 1)))
+            let top = cneg(cadd(z.clone(), one.clone(), deadline)?)
+            let q = cdiv(top, cadd(z.clone(), cneg(move one), deadline)?, deadline)?
+            let root = q.value.frac_pow(Complex.of(Real.of(BigRat { num: .Small(1), den: .Small(2) })), deadline)?
+            cln(root, deadline)?
+        }
+        _ => fail .Msg("expected a real number")
+    }
+    move out.value
+}
+
+@derive(Copy, Eq)
+pub enum Parens { No, IfComplex, IfComplexOrFraction }
+
+pub fn Complex.format(a: Complex, exact: bool, style: Style, base: Base, parens: Parens, deadline: u64) -> Exact<str> fails { Err } {
+    let on_fraction = parens is .IfComplexOrFraction
+    if a.is_real() {
+        let r = a.re.format(base, style, false, on_fraction, deadline)?
+        return also(move r, exact)
+    }
+    let shown: Style = if style is .Auto { .Exact } else { style }
+    if a.re.is_zero() { return also(a.im.format(base, shown, true, on_fraction, deadline)?, exact) }
+    let re = a.re.format(base, shown, false, false, deadline)?
+    let minus = !a.im.r.is_pos()
+    let mag = Real { pi: a.im.pi, r: BigRat { neg: a.im.r.neg != minus, ..a.im.r.clone() } }
+    let im = mag.format(base, shown, true, false, deadline)?
+    let sum = "${re.value}${if minus { " - " } else { " + " }}${im.value}"
+    Exact { value: if parens is .No { move sum } else { "($sum)" }, exact: exact && re.exact && im.exact }
+}

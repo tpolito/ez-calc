@@ -1,0 +1,413 @@
+namespace fend
+
+pub enum Expr {
+    Lit(Value)
+    Ident(str)
+    Parens(Expr)
+    Minus(Expr)
+    Plus(Expr)
+    /// `/x`
+    Inverse(Expr)
+    Factorial(Expr)
+    Bop { op: Bop, a: Expr, b: Expr }
+    /// Call a function or multiply.
+    Apply(Expr, Expr)
+    /// Call a function; the left side must be one.
+    Call(Expr, Expr)
+    /// A number next to something: multiply.
+    ApplyMul(Expr, Expr)
+    As(Expr, Expr)
+    Lambda { param: str, body: Expr }
+    Of { name: str, of: Expr }
+    Assign { name: str, value: Expr }
+    Equal { equal: bool, a: Expr, b: Expr }
+    Then(Expr, Expr)
+}
+
+@derive(Copy)
+pub enum ParseError {
+    ExpectedToken
+    Expected { found: Sym, want: Sym }
+    ExpectedSym(Sym)
+    ExpectedIdent
+    Unexpected(Sym)
+    InvalidOperands
+    UnexpectedInput
+    ExpectedDot
+    TooDeep
+}
+
+pub fn ParseError.text(e: ParseError) -> str {
+    match e {
+        .ExpectedToken => "expected a token"
+        .Expected { found, want } => "found '${found.text()}' while expecting '${want.text()}'"
+        .ExpectedSym(s) => "found an invalid token while expecting '${s.text()}'"
+        .ExpectedIdent => "expected an identifier"
+        .Unexpected(s) => "expected a value, instead found '${s.text()}'"
+        .InvalidOperands => "error"
+        .UnexpectedInput => "unexpected input found"
+        .TooDeep => "expression is nested too deeply"
+        .ExpectedDot => "missing '.' in lambda (expected e.g. \\x.x)"
+    }
+}
+
+/// An expression and the index of the token after it.
+priv struct Parsed {
+    e: Expr
+    at: u64
+}
+
+priv fn sym_at(t: Vec<Token>, at: u64) -> Option<Sym> {
+    if at < t.len() && t[at] is .Sym(s) { .Some(s) } else { .None }
+}
+
+priv fn is_sym(t: Vec<Token>, at: u64, want: Sym) -> bool { sym_at(t, at) == .Some(want) }
+
+priv fn is_num(t: Vec<Token>, at: u64) -> bool { at < t.len() && t[at] is .Num(_) }
+
+priv fn expect(t: Vec<Token>, at: u64, want: Sym) -> u64 fails { ParseError } {
+    if at >= t.len() { fail .ExpectedToken }
+    match t[at] {
+        .Sym(s) => if s == want { at + 1 } else { fail .Expected { found: s, want } }
+        _ => fail .ExpectedSym(want)
+    }
+}
+
+priv fn bop(op: Bop, move a: Expr, move b: Expr) -> Expr { .Bop { op, a: move a, b: move b } }
+
+priv fn parse_primary(t: Vec<Token>, at: u64) -> Parsed fails { ParseError } {
+    if at >= t.len() { fail .ExpectedToken }
+    match t[at] {
+        .Num(n) => Parsed { e: .Lit(.Num(n.clone())), at: at + 1 }
+        .Ident(_) => parse_ident(t, at)?
+        .Str(s) => Parsed { e: .Lit(.Str(s.clone())), at: at + 1 }
+        .Date(d) => Parsed { e: .Lit(.Date(d)), at: at + 1 }
+        .Sym(.Open) => {
+            if is_sym(t, at + 1, .Close) { return Parsed { e: .Lit(.Unit), at: at + 2 } }
+            let inner = parse_statements(t, at + 1)?
+            // Closing parentheses may be left out at the end.
+            let end = if inner.at < t.len() { expect(t, inner.at, .Close)? } else { inner.at }
+            Parsed { e: .Parens(move inner.e), at: end }
+        }
+        .Sym(.Backslash) => {
+            let name = parse_ident(t, at + 1)?
+            match move name.e {
+                .Ident(param) => {
+                    if !is_sym(t, name.at, .Dot) { fail .ExpectedDot }
+                    let body = parse_function(t, name.at + 1)?
+                    Parsed { e: .Lambda { param, body: move body.e }, at: body.at }
+                }
+                _ => fail .ExpectedIdent
+            }
+        }
+        .Sym(s) => fail .Unexpected(s)
+    }
+}
+
+priv fn parse_ident(t: Vec<Token>, at: u64) -> Parsed fails { ParseError } {
+    if at >= t.len() { fail .ExpectedToken }
+    let .Ident(name) = t[at] else { fail .ExpectedIdent }
+    if name == "light" && at + 1 < t.len() && t[at + 1] is .Ident(_) {
+        let of = parse_ident(t, at + 1)?
+        return Parsed { e: .Apply(.Ident(name.clone()), move of.e), at: of.at }
+    }
+    if is_sym(t, at + 1, .Of) {
+        let inner = parse_primary(t, at + 2)?
+        return Parsed { e: .Of { name: name.clone(), of: move inner.e }, at: inner.at }
+    }
+    Parsed { e: .Ident(name.clone()), at: at + 1 }
+}
+
+priv fn parse_power(t: Vec<Token>, at: u64, unary: bool) -> Parsed fails { ParseError } {
+    if unary {
+        if sym_at(t, at) is .Some(s) {
+            if s is .Sub | .Add | .Div {
+                let r = parse_power(t, at + 1, true)?
+                let e: Expr = match s {
+                    .Sub => .Minus(move r.e)
+                    .Add => .Plus(move r.e)
+                    _ => .Inverse(move r.e)
+                }
+                return Parsed { e: move e, at: r.at }
+            }
+        }
+    }
+    let r = parse_primary(t, at)?
+    while is_sym(t, r.at, .Factorial) {
+        r.e = .Factorial(move r.e)
+        r.at += 1
+    }
+    if is_sym(t, r.at, .Pow) {
+        let rhs = parse_power(t, r.at + 1, true)?
+        return Parsed { e: bop(.Pow, move r.e, move rhs.e), at: rhs.at }
+    }
+    r
+}
+
+priv fn is_literal(e: Expr) -> bool { e is .Lit(.Num(_)) }
+
+/// A `%` between operands is modulo, unless an operator follows (`10% + 5`).
+priv fn is_modulo(t: Vec<Token>, at: u64) -> bool {
+    if at >= t.len() || !(t[at] is .Ident(name) && name == "%") { return false }
+    let next = sym_at(t, at + 1)
+    next is .None || next == .Some(Sym.Open)
+}
+
+/// `3/4` as two plain numbers, for mixed fractions like `1 3/4`.
+priv fn is_fraction(t: Vec<Token>, at: u64) -> bool {
+    is_num(t, at) && is_sym(t, at + 1, .Div) && is_num(t, at + 2) && !is_sym(t, at + 3, .Factorial)
+        && !is_sym(t, at + 3, .Pow)
+}
+
+/// Which literal of the left side a mixed fraction extends.
+priv enum MixedLeft { None, Whole, Factor }
+
+priv fn signed_literal(e: Expr) -> bool {
+    match e {
+        .Minus(x) => is_literal(x)
+        _ => is_literal(e)
+    }
+}
+
+priv fn mixed_left(e: Expr) -> MixedLeft {
+    if signed_literal(e) { return .Whole }
+    if e is .Bop { op: .Mul, b, .. } && signed_literal(b) { return .Factor }
+    .None
+}
+
+priv fn with_fraction(move whole: Expr, move fraction: Expr) -> Expr {
+    let op: Bop = if whole is .Minus(_) { .Minus } else { .Plus }
+    bop(op, move whole, move fraction)
+}
+
+/// What to do with two operands side by side.
+priv fn juxtapose(move lhs: Expr, move rhs: Expr) -> Expr {
+    if is_literal(rhs) {
+        // `$5` puts the unit first.
+        if lhs is .Ident(s) && (s == "$$" || s == "£" || s == "¥") { return .Apply(move lhs, move rhs) }
+        if lhs is .Minus(_) { return .Apply(move lhs, move rhs) }
+        return .Call(move lhs, move rhs)
+    }
+    if lhs is .Minus(_) { return .Apply(move lhs, move rhs) }
+    if (is_literal(lhs) || lhs is .ApplyMul(_, _)) && !(rhs is .Bop { op: .Pow, .. }) { return .ApplyMul(move lhs, move rhs) }
+    .Apply(move lhs, move rhs)
+}
+
+/// Two numbers side by side are left for mixed fractions and `6 feet 1 inch`.
+priv fn can_juxtapose(lhs: Expr, rhs: Expr) -> bool {
+    let numeric = is_literal(lhs) || lhs is .ApplyMul(_, _)
+    if is_literal(rhs) { return !numeric && !(lhs is .Minus(x) && is_literal(x)) }
+    if rhs is .Bop { op: .Pow, a, .. } && is_literal(a) { return !numeric && !(lhs is .Minus(_)) }
+    true
+}
+
+priv fn parse_product(t: Vec<Token>, from: u64) -> Parsed fails { ParseError } {
+    let r = parse_power(t, from, true)?
+    while r.at < t.len() {
+        let op: Option<Bop> = match sym_at(t, r.at) {
+            .Some(.Mul) => .Some(.Mul)
+            .Some(.Div) => .Some(.Div)
+            .Some(.Mod) => .Some(.Mod)
+            _ => if is_modulo(t, r.at) { .Some(.Mod) } else { .None }
+        }
+        if op is .Some(o) {
+            match move (try parse_power(t, r.at + 1, true)) {
+                .Ok(rhs) => {
+                    r = Parsed { e: bop(o, move r.e, move rhs.e), at: rhs.at }
+                    continue
+                }
+                .Err(_) => {}
+            }
+        }
+        if is_fraction(t, r.at) {
+            let left = mixed_left(r.e)
+            if !(left is .None) {
+                let top = parse_primary(t, r.at)?
+                let bottom = parse_primary(t, r.at + 2)?
+                let fraction = bop(.Div, move top.e, move bottom.e)
+                r = Parsed { e: attach_fraction(move r.e, move fraction, left is .Factor), at: r.at + 3 }
+                continue
+            }
+        }
+        match move (try parse_power(t, r.at, false)) {
+            .Ok(rhs) => {
+                if !can_juxtapose(r.e, rhs.e) { break }
+                r = Parsed { e: juxtapose(move r.e, move rhs.e), at: rhs.at }
+            }
+            .Err(_) => break
+        }
+    }
+    r
+}
+
+priv fn attach_fraction(move e: Expr, move fraction: Expr, to_factor: bool) -> Expr {
+    if !to_factor { return with_fraction(move e, move fraction) }
+    match move e {
+        .Bop { op, a, b } => bop(op, move a, with_fraction(move b, move fraction))
+        _ => move fraction
+    }
+}
+
+/// `6 feet 1 inch`
+priv fn parse_implicit_sum(t: Vec<Token>, at: u64) -> Parsed fails { ParseError } {
+    let r = parse_product(t, at)?
+    if r.at >= t.len() || !(r.e is .ApplyMul(_, _)) { return r }
+    match move (try parse_implicit_sum(t, r.at)) {
+        .Ok(rhs) => {
+            if rhs.e is .ApplyMul(_, _) | .Lit(_) | .Bop { op: .ImplicitPlus, .. } {
+                return Parsed { e: bop(.ImplicitPlus, move r.e, move rhs.e), at: rhs.at }
+            }
+            r
+        }
+        .Err(_) => r
+    }
+}
+
+priv fn parse_sum(t: Vec<Token>, at: u64) -> Parsed fails { ParseError } {
+    let r = parse_implicit_sum(t, at)?
+    loop {
+        let op = sym_at(t, r.at)
+        if !(op is .Some(.Add | .Sub | .To)) { break }
+        match move (try parse_implicit_sum(t, r.at + 1)) {
+            .Ok(rhs) => {
+                let e = match op {
+                    .Some(.Add) => bop(.Plus, move r.e, move rhs.e)
+                    .Some(.Sub) => bop(.Minus, move r.e, move rhs.e)
+                    _ => Expr.As(move r.e, move rhs.e)
+                }
+                r = Parsed { e: move e, at: rhs.at }
+            }
+            .Err(_) => break
+        }
+        continue
+    }
+    r
+}
+
+/// Left-associative operators below `+`, tightest first.
+priv const LEVELS: [(Sym, Sym, Bop, Bop); 6] = [
+    (Sym.Shl, Sym.Shr, Bop.Bits(Bitwise.ShiftLeft), Bop.Bits(Bitwise.ShiftRight)),
+    (Sym.And, Sym.And, Bop.Bits(Bitwise.And), Bop.Bits(Bitwise.And)),
+    (Sym.Xor, Sym.Xor, Bop.Bits(Bitwise.Xor), Bop.Bits(Bitwise.Xor)),
+    (Sym.Or, Sym.Or, Bop.Bits(Bitwise.Or), Bop.Bits(Bitwise.Or)),
+    (Sym.Combination, Sym.Combination, Bop.Combination, Bop.Combination),
+    (Sym.Permutation, Sym.Permutation, Bop.Permutation, Bop.Permutation),
+]
+
+priv fn parse_level(t: Vec<Token>, at: u64, level: u64) -> Parsed fails { ParseError } {
+    if level == 0 { return parse_sum(t, at)? }
+    let (s1, s2, op1, op2) = LEVELS[level - 1]
+    let r = parse_level(t, at, level - 1)?
+    while sym_at(t, r.at) is .Some(s) && (s == s1 || s == s2) {
+        let rhs = parse_level(t, r.at + 1, level - 1)?
+        r = Parsed { e: bop(if s == s1 { op1 } else { op2 }, move r.e, move rhs.e), at: rhs.at }
+    }
+    r
+}
+
+priv fn parse_function(t: Vec<Token>, at: u64) -> Parsed fails { ParseError } {
+    let lhs = parse_level(t, at, 6)?
+    if !is_sym(t, lhs.at, .Colon) { return lhs }
+    let next = lhs.at + 1
+    match move lhs.e {
+        .Ident(param) => {
+            let body = parse_function(t, next)?
+            Parsed { e: .Lambda { param, body: move body.e }, at: body.at }
+        }
+        _ => fail .ExpectedIdent
+    }
+}
+
+priv fn parse_assignment(t: Vec<Token>, at: u64) -> Parsed fails { ParseError } {
+    let lhs = parse_function(t, at)?
+    let next = sym_at(t, lhs.at)
+    if next is .Some(.Equal | .NotEqual) {
+        let rhs = parse_function(t, lhs.at + 1)?
+        lhs = Parsed { e: .Equal { equal: next is .Some(.Equal), a: move lhs.e, b: move rhs.e }, at: rhs.at }
+    }
+    if !is_sym(t, lhs.at, .Assign) { return lhs }
+    let after = lhs.at + 1
+    match move lhs.e {
+        .Ident(name) => {
+            let value = parse_assignment(t, after)?
+            Parsed { e: .Assign { name, value: move value.e }, at: value.at }
+        }
+        _ => fail .ExpectedIdent
+    }
+}
+
+priv fn parse_statements(t: Vec<Token>, from: u64) -> Parsed fails { ParseError } {
+    let at = from
+    while is_sym(t, at, .Semicolon) { at += 1 }
+    if at >= t.len() { return Parsed { e: .Lit(.Unit), at } }
+    let r = parse_assignment(t, at)?
+    while is_sym(t, r.at, .Semicolon) {
+        if r.at + 1 >= t.len() || is_sym(t, r.at + 1, .Semicolon) {
+            r.at += 1
+            continue
+        }
+        let rhs = parse_assignment(t, r.at + 1)?
+        r = Parsed { e: .Then(move r.e, move rhs.e), at: rhs.at }
+    }
+    r
+}
+
+/// Whether the parser would recurse too far: parentheses and everything that nests to the right.
+priv fn too_deep(t: Vec<Token>) -> bool {
+    let open: u64 = 0
+    let right: u64 = 0
+    let deepest: u64 = 0
+    let prefix: u64 = 0
+    for i in 0..t.len() {
+        if t[i] is .Sym(s) {
+            match s {
+                .Open => open += 1
+                .Close => if open > 0 { open -= 1 }
+                .Pow | .Colon | .Backslash | .Assign | .Of => right += 1
+                .Semicolon => right = 0
+                _ => {}
+            }
+            prefix = if s is .Sub | .Add | .Div { prefix + 1 } else { 0 }
+        } else {
+            if t[i] is .Ident(name) && name == "light" { right += 1 }
+            prefix = 0
+        }
+        deepest = std.num.max(deepest, open + right + prefix)
+    }
+    deepest > MAX_DEPTH
+}
+
+priv fn parse(t: Vec<Token>) -> Expr fails { ParseError } {
+    if too_deep(t) { fail .TooDeep }
+    let r = parse_statements(t, 0)?
+    if r.at < t.len() { fail .UnexpectedInput }
+    move r.e
+}
+
+/// The expression as fend prints it (inside lambdas).
+pub fn Expr.text(e: Expr, mut ctx: Context, deadline: u64) -> str fails { Err } {
+    match e {
+        .Lit(v) => if v is .Str(s) { "\"$s\"" } else { v.text(true, mut ctx, deadline)? }
+        .Ident(s) => s.clone()
+        .Parens(x) => "(${x.text(mut ctx, deadline)?})"
+        .Minus(x) => "(-${x.text(mut ctx, deadline)?})"
+        .Plus(x) => "(+${x.text(mut ctx, deadline)?})"
+        .Inverse(x) => "(/${x.text(mut ctx, deadline)?})"
+        .Factorial(x) => "${x.text(mut ctx, deadline)?}!"
+        .Bop { op, a, b } => "(${a.text(mut ctx, deadline)?}${op.text()}${b.text(mut ctx, deadline)?})"
+        .Apply(a, b) => "(${a.text(mut ctx, deadline)?} (${b.text(mut ctx, deadline)?}))"
+        .Call(a, b) => "(${a.text(mut ctx, deadline)?} ${b.text(mut ctx, deadline)?})"
+        .ApplyMul(a, b) => "(${a.text(mut ctx, deadline)?} ${b.text(mut ctx, deadline)?})"
+        .As(a, b) => "(${a.text(mut ctx, deadline)?} as ${b.text(mut ctx, deadline)?})"
+        .Lambda { param, body } => {
+            let b = body.text(mut ctx, deadline)?
+            if param.contains(".") { "($param:$b)" } else { "\\$param.$b" }
+        }
+        .Of { name, of } => "$name of ${of.text(mut ctx, deadline)?}"
+        .Assign { name, value } => "$name = ${value.text(mut ctx, deadline)?}"
+        .Equal { equal, a, b } => {
+            "${a.text(mut ctx, deadline)?} ${if equal { "==" } else { "!=" }} ${b.text(mut ctx, deadline)?}"
+        }
+        .Then(a, b) => "${a.text(mut ctx, deadline)?}; ${b.text(mut ctx, deadline)?}"
+    }
+}

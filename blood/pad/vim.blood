@@ -1,0 +1,591 @@
+/// The vim state machine: keys in; edits, selection and commands out.
+namespace pad
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Normal, Insert, Visual, VisualLine }
+
+pub fn Mode.label(m: Mode) -> str {
+    match m {
+        .Normal => "NORMAL"
+        .Insert => "INSERT"
+        .Visual => "VISUAL"
+        .VisualLine => "V-LINE"
+    }
+}
+
+pub fn Mode.is_visual(m: Mode) -> bool { m is .Visual | .VisualLine }
+
+@derive(Copy, Eq)
+pub enum Key {
+    Char(u32)
+    Esc
+    CtrlR
+}
+
+/// What the vim core can't do on its own; the editor does it.
+@derive(Copy, Eq, Show)
+pub enum Command {
+    Undo(u64)
+    Redo(u64)
+    Search
+    SearchNext(u64)
+    SearchPrev(u64)
+}
+
+/// Replace `at` in the text before the edit.
+@derive(Eq)
+pub struct Edit {
+    pub at: Range
+    pub text: str
+}
+
+pub struct Outcome {
+    /// `false`: let the editor handle the key (typing in Insert mode).
+    pub consumed: bool = true
+    pub edit: Option<Edit> = Option<Edit>.None
+    /// Editor selection after the edit (a caret when empty).
+    pub selection: Range
+    /// The caret is at the start of `selection`.
+    pub reversed: bool = false
+    pub command: Option<Command> = Option<Command>.None
+}
+
+priv fn caret(p: u64) -> Outcome { Outcome { selection: Range { from: p, to: p } } }
+
+priv fn edited(at: Range, move text: str, p: u64) -> Outcome {
+    Outcome { edit: .Some(Edit { at, text: move text }), selection: Range { from: p, to: p } }
+}
+
+priv fn commanded(p: u64, c: Command) -> Outcome { Outcome { selection: Range { from: p, to: p }, command: .Some(c) } }
+
+@derive(Copy, Eq)
+priv enum Op { Delete, Change, Yank }
+
+priv fn op_of(c: u32) -> Option<Op> {
+    match c {
+        'd' => .Some(.Delete)
+        'c' => .Some(.Change)
+        'y' => .Some(.Yank)
+        _ => .None
+    }
+}
+
+@derive(Copy)
+priv enum Target {
+    Motion(Motion)
+    Lines
+    Object { inner: bool, big: bool }
+}
+
+@derive(Copy)
+priv enum Cmd {
+    Move { m: Motion, count: Option<u64> }
+    Op { op: Op, count: Option<u64>, target: Target }
+    Object { inner: bool, big: bool }
+    Replace { c: u32, count: u64 }
+    Simple { c: u32, count: Option<u64> }
+}
+
+@derive(Copy)
+priv enum ParsedKeys {
+    Incomplete
+    Invalid
+    Cmd(Cmd)
+}
+
+/// Ctrl+R in the key buffer.
+priv const CTRL_R: u32 = 18
+priv const NORMAL_SIMPLE: str = "xXDCsSYpPJu\u{12}iaIAoOvV/nN"
+priv const VISUAL_SIMPLE: str = "dxXDcsCSyYJpPovV/"
+priv const MAX_COUNT: u64 = 100_000
+
+@derive(Copy)
+priv struct Counted {
+    count: Option<u64>
+    /// Index of the key after the count.
+    at: u64
+}
+
+priv fn take_count(keys: [u32], from: u64) -> Counted {
+    let n: u64 = 0
+    let at = from
+    while at < keys.len() && keys[at] >= '0' && keys[at] <= '9' && !(at == from && keys[at] == '0') {
+        n = std.num.min(n * 10 + (keys[at] - '0').to_u64(), MAX_COUNT)
+        at += 1
+    }
+    Counted { count: if at == from { .None } else { .Some(n) }, at }
+}
+
+priv fn times(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    if a is .None && b is .None { return .None }
+    .Some(std.num.min((a ?? 1) * (b ?? 1), MAX_COUNT))
+}
+
+priv fn parse_motion(keys: [u32], count: Option<u64>) -> ParsedKeys {
+    if keys.len() == 0 { return .Incomplete }
+    if keys[0] == 'g' {
+        if keys.len() == 1 { return .Incomplete }
+        return if keys.len() == 2 && keys[1] == 'g' { .Cmd(.Move { m: .FileStart, count }) } else { .Invalid }
+    }
+    if keys.len() == 1 && motion_of(keys[0]) is .Some(m) { return .Cmd(.Move { m, count }) }
+    .Invalid
+}
+
+priv fn is_object(keys: [u32]) -> bool { keys.len() == 2 && (keys[0] == 'i' || keys[0] == 'a') && (keys[1] == 'w' || keys[1] == 'W') }
+
+priv fn has_char(set: str, c: u32) -> bool { c < 128 && set.contains(std.text.from_scalar(c)) }
+
+priv fn parse_normal(keys: [u32]) -> ParsedKeys {
+    let c1 = take_count(keys, 0)
+    let rest = keys[c1.at..]
+    if rest.len() == 0 { return .Incomplete }
+    if op_of(rest[0]) is .Some(op) {
+        let c2 = take_count(rest, 1)
+        let count = times(c1.count, c2.count)
+        let what = rest[c2.at..]
+        if what.len() == 0 { return .Incomplete }
+        if what.len() == 1 && (what[0] == 'i' || what[0] == 'a') { return .Incomplete }
+        if what.len() == 1 && what[0] == rest[0] { return .Cmd(.Op { op, count, target: .Lines }) }
+        if is_object(what) {
+            return .Cmd(.Op { op, count, target: .Object { inner: what[0] == 'i', big: what[1] == 'W' } })
+        }
+        let r = parse_motion(what, count)
+        if r is .Cmd(c) && c is .Move { m, count: n } { return .Cmd(.Op { op, count: n, target: .Motion(m) }) }
+        return r
+    }
+    if rest[0] == 'r' {
+        return if rest.len() == 1 { .Incomplete } else { .Cmd(.Replace { c: rest[1], count: c1.count ?? 1 }) }
+    }
+    if rest.len() == 1 && has_char(NORMAL_SIMPLE, rest[0]) { return .Cmd(.Simple { c: rest[0], count: c1.count }) }
+    parse_motion(rest, c1.count)
+}
+
+priv fn parse_visual(keys: [u32]) -> ParsedKeys {
+    let c1 = take_count(keys, 0)
+    let rest = keys[c1.at..]
+    if rest.len() == 0 { return .Incomplete }
+    if rest.len() == 1 && (rest[0] == 'i' || rest[0] == 'a' || rest[0] == 'r') { return .Incomplete }
+    if is_object(rest) { return .Cmd(.Object { inner: rest[0] == 'i', big: rest[1] == 'W' }) }
+    if rest.len() == 2 && rest[0] == 'r' { return .Cmd(.Replace { c: rest[1], count: 1 }) }
+    if rest.len() == 1 && has_char(VISUAL_SIMPLE, rest[0]) { return .Cmd(.Simple { c: rest[0], count: c1.count }) }
+    parse_motion(rest, c1.count)
+}
+
+/// `t` with `at` replaced, for positions after an edit.
+priv fn splice(t: str, at: Range, with: str) -> str { "${t[..at.from]}$with${t[at.to..]}" }
+
+/// Lines `l1..=l2`. With `newline`, one line break goes along so that deleting the range removes
+/// the lines entirely (the one before them, on the last line).
+priv fn lines_range(t: str, l1: u64, l2: u64, newline: bool) -> Range {
+    let from = line_start_of(t, l1)
+    let to = line_end(t, line_start_of(t, l2))
+    if !newline { return Range { from, to } }
+    if to < t.len() { return Range { from, to: to + 1 } }
+    Range { from: if from > 0 { from - 1 } else { 0 }, to }
+}
+
+/// Exclusive end for an inclusive position (never swallows a line break).
+priv fn past(t: str, p: u64) -> u64 { if char_at(t, p) == '\n' { p } else { next_char(t, p) } }
+
+priv fn without_newline(s: str) -> str { if s.ends_with("\n") { piece(s, 0, s.len() - 1) } else { s.clone() } }
+
+/// What an operator acts on. For linewise ones it only needs to touch the first and last line.
+@derive(Copy)
+priv struct Span {
+    at: Range
+    lines: bool
+}
+
+pub struct Vim {
+    pub mode: Mode = Mode.Normal
+    priv keys: Vec<u32> = []
+    /// The register; linewise text ends with a newline.
+    priv reg: str = ""
+    priv reg_lines: bool = false
+    /// Sticky column for `j`/`k`.
+    priv want: Option<u64> = Option<u64>.None
+    /// Visual mode anchor and head (both on characters).
+    priv anchor: u64 = 0
+    priv head: u64 = 0
+}
+
+pub fn Vim.new() -> Vim { Vim {} }
+
+/// Keys of an unfinished command, like vim's `showcmd`.
+pub fn Vim.pending(v: Vim) -> str {
+    let out: str = ""
+    for c in v.keys { if c == '\n' { out.push("⏎") } else if c >= 32 { out.push_scalar(c) } }
+    out
+}
+
+/// The block cursor of a visual mode.
+pub fn Vim.visual_head(v: Vim) -> Option<u64> { if v.mode.is_visual() { .Some(v.head) } else { .None } }
+
+/// Back to Normal, for example when the mouse changed the selection.
+pub fn Vim.reset(mut v: Vim) {
+    v.mode = .Normal
+    v.keys.clear()
+    v.want = .None
+}
+
+/// Handle one key; `at` is the editor caret (used in Normal and Insert mode).
+pub fn Vim.handle(mut v: Vim, key: Key, t: str, at: u64) -> Outcome {
+    let cur = floor_boundary(t, at)
+    if v.mode is .Insert {
+        if !(key is .Esc) { return Outcome { consumed: false, selection: Range { from: cur, to: cur } } }
+        v.mode = .Normal
+        return caret(clamp_normal(t, if cur > line_start(t, cur) { prev_char(t, cur) } else { cur }))
+    }
+    let visual = v.mode.is_visual()
+    if visual {
+        v.head = clamp_normal(t, v.head)
+        v.anchor = clamp_normal(t, v.anchor)
+    } else {
+        cur = clamp_normal(t, cur)
+    }
+    match key {
+        .Esc => {
+            if visual && v.keys.is_empty() {
+                v.mode = .Normal
+                return caret(v.head)
+            }
+            v.keys.clear()
+            return if visual { visual_outcome(v, t) } else { caret(cur) }
+        }
+        .Char(c) => v.keys.push(c)
+        .CtrlR => v.keys.push(CTRL_R)
+    }
+    let parsed = if visual { parse_visual(v.keys) } else { parse_normal(v.keys) }
+    if !(parsed is .Incomplete) { v.keys.clear() }
+    if parsed is .Cmd(cmd) { return if visual { visual_cmd(mut v, cmd, t) } else { normal_cmd(mut v, cmd, t, cur) } }
+    if visual { visual_outcome(v, t) } else { caret(cur) }
+}
+
+priv fn set_reg(mut v: Vim, move text: str, lines: bool) {
+    if lines && !text.ends_with("\n") { text.push("\n") }
+    v.reg = move text
+    v.reg_lines = lines
+}
+
+priv fn insert_at(mut v: Vim, p: u64) -> Outcome {
+    v.mode = .Insert
+    caret(p)
+}
+
+priv fn normal_cmd(mut v: Vim, cmd: Cmd, t: str, cur: u64) -> Outcome {
+    if !(cmd is .Move { .. }) { v.want = .None }
+    match cmd {
+        .Move { m, count } => match apply_motion(t, cur, m, count, mut v.want, false) {
+            .Some(p) => caret(clamp_normal(t, p))
+            .None => caret(cur)
+        }
+        .Op { op, count, target } => {
+            let span = op_span(mut v, op, t, cur, count, target)
+            v.want = .None
+            match span {
+                .Some(s) => apply_op(mut v, op, t, cur, s)
+                .None => caret(cur)
+            }
+        }
+        .Object { .. } => caret(cur)
+        .Replace { c, count } => {
+            let end = cur
+            for _ in 0..count {
+                // Too few characters: vim does nothing.
+                if end >= line_end(t, cur) { return caret(cur) }
+                end = next_char(t, end)
+            }
+            let at = Range { from: cur, to: end }
+            let ch = std.text.from_scalar(c)
+            if c == '\n' { return edited(at, "\n", cur + 1) }
+            edited(at, std.text.repeat(ch, count), cur + (count - 1) * ch.len())
+        }
+        .Simple { c, count } => normal_simple(mut v, c, count, t, cur)
+    }
+}
+
+priv fn normal_simple(mut v: Vim, c: u32, count: Option<u64>, t: str, cur: u64) -> Outcome {
+    let n = std.num.max(count ?? 1, 1)
+    let start = line_start(t, cur)
+    let end = line_end(t, cur)
+    match c {
+        'x' | 's' => {
+            let to = cur
+            for _ in 0..n { if to < end { to = next_char(t, to) } }
+            apply_op(mut v, if c == 'x' { .Delete } else { .Change }, t, cur, Span { at: Range { from: cur, to }, lines: false })
+        }
+        'X' => {
+            let from = cur
+            for _ in 0..n { if from > start { from = prev_char(t, from) } }
+            apply_op(mut v, .Delete, t, cur, Span { at: Range { from, to: cur }, lines: false })
+        }
+        'D' | 'C' => {
+            let line = std.num.min(line_index(t, cur) + n - 1, line_count(t) - 1)
+            let at = Range { from: cur, to: line_end(t, line_start_of(t, line)) }
+            apply_op(mut v, if c == 'D' { .Delete } else { .Change }, t, cur, Span { at, lines: false })
+        }
+        'S' | 'Y' => {
+            let op: Op = if c == 'S' { .Change } else { .Yank }
+            match op_span(mut v, op, t, cur, count, .Lines) {
+                .Some(s) => apply_op(mut v, op, t, cur, s)
+                .None => caret(cur)
+            }
+        }
+        'p' | 'P' => paste(v, t, cur, n, c == 'p')
+        'J' => join(t, line_index(t, cur), std.num.max(n, 2), cur)
+        'u' => commanded(cur, .Undo(n))
+        CTRL_R => commanded(cur, .Redo(n))
+        'i' => insert_at(mut v, cur)
+        'a' => insert_at(mut v, if cur < end { next_char(t, cur) } else { cur })
+        'I' => insert_at(mut v, first_non_blank(t, cur))
+        'A' => insert_at(mut v, end)
+        'o' => {
+            v.mode = .Insert
+            edited(Range { from: end, to: end }, "\n", end + 1)
+        }
+        'O' => {
+            v.mode = .Insert
+            edited(Range { from: start, to: start }, "\n", start)
+        }
+        'v' | 'V' => {
+            v.mode = if c == 'v' { .Visual } else { .VisualLine }
+            v.anchor = cur
+            v.head = cur
+            visual_outcome(v, t)
+        }
+        '/' => commanded(cur, .Search)
+        'n' => commanded(cur, .SearchNext(n))
+        'N' => commanded(cur, .SearchPrev(n))
+        _ => caret(cur)
+    }
+}
+
+priv fn op_span(mut v: Vim, op: Op, t: str, cur: u64, count: Option<u64>, target: Target) -> Option<Span> {
+    let n = std.num.max(count ?? 1, 1)
+    match target {
+        .Lines => {
+            let l1 = line_index(t, cur)
+            let l2 = std.num.min(l1 + n - 1, line_count(t) - 1)
+            .Some(Span { at: Range { from: line_start_of(t, l1), to: line_start_of(t, l2) }, lines: true })
+        }
+        .Object { inner, big } => {
+            let r = word_object(t, cur, inner, big)
+            for _ in 1..n {
+                if r.to >= line_end(t, cur) { break }
+                r.to = word_object(t, r.to, inner, big).to
+            }
+            if r.from == r.to { .None } else { .Some(Span { at: r, lines: false }) }
+        }
+        .Motion(m) => {
+            // `cw` on a word acts like `ce`: the blank after it stays.
+            if op is .Change && m is .WordFwd(big) && class_at(t, cur, big) != 0 {
+                let p = cur
+                for i in 0..n { if !(i == 0 && is_word_end(t, p, big)) { p = next_word_end(t, p, big) } }
+                return .Some(Span { at: Range { from: cur, to: past(t, p) }, lines: false })
+            }
+            let to = apply_motion(t, cur, m, count, mut v.want, true)?
+            let lo = std.num.min(cur, to)
+            let hi = std.num.max(cur, to)
+            .Some(match motion_kind(m) {
+                .Linewise => Span { at: Range { from: lo, to: hi }, lines: true }
+                .Exclusive => Span { at: Range { from: lo, to: hi }, lines: false }
+                .Inclusive => Span { at: Range { from: lo, to: past(t, hi) }, lines: false }
+            })
+        }
+    }
+}
+
+priv fn apply_op(mut v: Vim, op: Op, t: str, cur: u64, s: Span) -> Outcome {
+    if s.lines {
+        let l1 = line_index(t, s.at.from)
+        let l2 = line_index(t, s.at.to)
+        let content = lines_range(t, l1, l2, false)
+        set_reg(mut v, piece(t, content.from, content.to), true)
+        match op {
+            // `yk` moves up to the target; `yy` and `yj` keep the caret.
+            .Yank => caret(clamp_normal(t, if l1 < line_index(t, cur) { s.at.from } else { cur }))
+            .Delete => {
+                let del = lines_range(t, l1, l2, true)
+                let new = splice(t, del, "")
+                let line = std.num.min(l1, line_count(new) - 1)
+                edited(del, "", clamp_normal(new, first_non_blank(new, line_start_of(new, line))))
+            }
+            .Change => {
+                v.mode = .Insert
+                edited(content, "", content.from)
+            }
+        }
+    } else {
+        let empty = s.at.from == s.at.to
+        if empty && !(op is .Change) { return caret(cur) }
+        if !empty { set_reg(mut v, piece(t, s.at.from, s.at.to), false) }
+        match op {
+            .Yank => caret(clamp_normal(t, s.at.from))
+            .Delete => edited(s.at, "", clamp_normal(splice(t, s.at, ""), s.at.from))
+            .Change => {
+                v.mode = .Insert
+                if empty { caret(s.at.from) } else { edited(s.at, "", s.at.from) }
+            }
+        }
+    }
+}
+
+priv fn paste(v: Vim, t: str, cur: u64, n: u64, after: bool) -> Outcome {
+    if v.reg.is_empty() { return caret(cur) }
+    let body = std.text.repeat(v.reg, n)
+    if v.reg_lines {
+        let at = if after { line_end(t, cur) } else { line_start(t, cur) }
+        let ins = if after { "\n${without_newline(body)}" } else { body }
+        let new = splice(t, Range { from: at, to: at }, ins)
+        let p = clamp_normal(new, first_non_blank(new, if after { at + 1 } else { at }))
+        return edited(Range { from: at, to: at }, move ins, p)
+    }
+    let at = if after && cur < line_end(t, cur) { next_char(t, cur) } else { cur }
+    let new = splice(t, Range { from: at, to: at }, body)
+    let p = clamp_normal(new, prev_char(new, at + body.len()))
+    edited(Range { from: at, to: at }, move body, p)
+}
+
+/// `J`: join `n` lines from line `l1` on, in one edit.
+priv fn join(t: str, l1: u64, n: u64, cur: u64) -> Outcome {
+    let last = line_count(t) - 1
+    if l1 >= last { return caret(cur) }
+    let block = lines_range(t, l1, std.num.min(l1 + n - 1, last), false)
+    let lines = piece(t, block.from, block.to).split("\n")
+    let acc = lines[0].clone()
+    let join_at = acc.len()
+    for i in 1..lines.len() {
+        let skip: u64 = 0
+        while skip < lines[i].len() && (lines[i].byte(skip) == ' ' || lines[i].byte(skip) == '\t') { skip += 1 }
+        let line = piece(lines[i], skip, lines[i].len())
+        join_at = acc.len()
+        if !line.is_empty() && !acc.is_empty() && !acc.ends_with(" ") && !acc.ends_with("\t") && !line.starts_with(")") {
+            acc.push(" ")
+        }
+        acc.push(line)
+    }
+    let p = clamp_normal(splice(t, block, acc), block.from + join_at)
+    edited(block, move acc, p)
+}
+
+// ---- visual modes ----
+
+/// The editor selection that shows the visual selection.
+priv fn visual_outcome(v: Vim, t: str) -> Outcome {
+    let lo = std.num.min(v.anchor, v.head)
+    let hi = std.num.max(v.anchor, v.head)
+    let selection = if v.mode is .VisualLine {
+        let end = line_end(t, hi)
+        Range { from: line_start(t, lo), to: if end < t.len() { end + 1 } else { end } }
+    } else {
+        Range { from: lo, to: next_char(t, hi) }
+    }
+    Outcome { selection, reversed: v.head < v.anchor }
+}
+
+/// What the visual selection covers for operators.
+priv fn visual_span(v: Vim, t: str, force_lines: bool) -> Span {
+    let from = std.num.min(v.anchor, v.head)
+    let to = std.num.max(v.anchor, v.head)
+    if v.mode is .VisualLine || force_lines { return Span { at: Range { from, to }, lines: true } }
+    Span { at: Range { from, to: past(t, to) }, lines: false }
+}
+
+priv fn whole_lines(t: str, at: Range) -> Range { lines_range(t, line_index(t, at.from), line_index(t, at.to), false) }
+
+priv fn visual_cmd(mut v: Vim, cmd: Cmd, t: str) -> Outcome {
+    match cmd {
+        .Move { m, count } => {
+            if apply_motion(t, v.head, m, count, mut v.want, false) is .Some(p) { v.head = clamp_normal(t, p) }
+            visual_outcome(v, t)
+        }
+        .Object { inner, big } => {
+            let r = word_object(t, v.head, inner, big)
+            if r.from < r.to {
+                v.mode = .Visual
+                v.anchor = r.from
+                v.head = prev_char(t, r.to)
+            }
+            visual_outcome(v, t)
+        }
+        .Op { .. } => visual_outcome(v, t)
+        .Replace { c, .. } => {
+            let s = visual_span(v, t, false)
+            let at = if s.lines { whole_lines(t, s.at) } else { s.at }
+            v.mode = .Normal
+            let with: str = ""
+            let p = at.from
+            while p < at.to {
+                let old = char_at(t, p)
+                with.push_scalar(if old == '\n' { old } else { c })
+                p = next_char(t, p)
+            }
+            edited(at, move with, at.from)
+        }
+        .Simple { c, .. } => visual_simple(mut v, c, t)
+    }
+}
+
+priv fn visual_simple(mut v: Vim, c: u32, t: str) -> Outcome {
+    let start = std.num.min(v.anchor, v.head)
+    let span = visual_span(v, t, c == 'X' || c == 'D' || c == 'C' || c == 'S' || c == 'Y')
+    match c {
+        'y' | 'Y' => {
+            v.mode = .Normal
+            let _ = apply_op(mut v, .Yank, t, start, span)
+            caret(clamp_normal(t, start))
+        }
+        'd' | 'x' | 'X' | 'D' => {
+            v.mode = .Normal
+            apply_op(mut v, .Delete, t, start, span)
+        }
+        'c' | 's' | 'C' | 'S' => {
+            v.mode = .Normal
+            apply_op(mut v, .Change, t, start, span)
+        }
+        'J' => {
+            v.mode = .Normal
+            let l1 = line_index(t, start)
+            let l2 = line_index(t, std.num.max(v.anchor, v.head))
+            join(t, l1, std.num.max(l2 - l1 + 1, 2), v.head)
+        }
+        'p' | 'P' => visual_paste(mut v, t, span)
+        'o' => {
+            std.mem.swap(mut v.anchor, mut v.head)
+            visual_outcome(v, t)
+        }
+        'v' | 'V' => {
+            let mode: Mode = if c == 'v' { .Visual } else { .VisualLine }
+            if v.mode == mode {
+                v.mode = .Normal
+                return caret(v.head)
+            }
+            v.mode = mode
+            visual_outcome(v, t)
+        }
+        '/' => {
+            v.mode = .Normal
+            commanded(v.head, .Search)
+        }
+        _ => visual_outcome(v, t)
+    }
+}
+
+/// Visual `p`: the selection and the register trade places.
+priv fn visual_paste(mut v: Vim, t: str, span: Span) -> Outcome {
+    v.mode = .Normal
+    let reg = v.reg.clone()
+    let reg_lines = v.reg_lines
+    let at = if span.lines { whole_lines(t, span.at) } else { span.at }
+    set_reg(mut v, piece(t, at.from, at.to), span.lines)
+    let with = if span.lines {
+        if reg_lines { without_newline(reg) } else { reg }
+    } else if reg_lines { "\n$reg" } else { reg }
+    let new = splice(t, at, with)
+    let p = if reg_lines {
+        clamp_normal(new, first_non_blank(new, at.from + (if span.lines { 0 } else { 1 })))
+    } else {
+        clamp_normal(new, std.num.max(prev_char(new, at.from + with.len()), at.from))
+    }
+    edited(at, move with, p)
+}

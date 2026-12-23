@@ -1,0 +1,389 @@
+/// A sheet is a multi-line document where each line may produce a result.
+///
+/// Evaluation is incremental: an edit only re-evaluates from the first changed line downward. The
+/// variables before that line are restored from the nearest checkpoint (kept every
+/// `CHECKPOINT_EVERY` lines, plus one just before the last edited line) by replaying the stored
+/// programs of the value lines in between.
+namespace engine
+
+@derive(Copy, Eq, Show)
+pub enum LineKind {
+    Blank
+    Header
+    Comment
+    /// Prose with no calculation.
+    Text
+    Value
+    /// Looked like a calculation but failed.
+    Error
+}
+
+@derive(Eq, Show)
+pub struct LineOutput {
+    pub kind: LineKind
+    /// Display string for the result column.
+    pub result: Option<str> = Option<str>.None
+    pub error: Option<str> = Option<str>.None
+}
+
+/// One evaluated line.
+priv struct Entry {
+    src: str
+    out: LineOutput
+    /// The fend program that produced the value (set iff `out.kind` is `Value`). Replaying these on
+    /// top of a checkpoint rebuilds the variables.
+    program: Option<str> = Option<str>.None
+    /// Variable assigned by this line (`x = …`), if it produced a value.
+    assigned: Option<str> = Option<str>.None
+    /// Whether the value counts towards `sum`/`total` of its block.
+    in_block: bool = false
+    /// Words dropped as unknown to fend before the last evaluation attempt.
+    dropped: Vec<str> = []
+}
+
+/// The variables after the first `lines` lines.
+priv struct Checkpoint {
+    lines: u64
+    vars: Map<str, fend.Value>
+    /// Grid checkpoints sit every `CHECKPOINT_EVERY` lines; the single other one sits just before
+    /// the most recently edited line.
+    grid: bool
+}
+
+/// Running state while walking down the sheet.
+priv struct Cursor {
+    /// Index of the last line that produced a value.
+    prev: Option<u64>
+    /// Value lines of the current block (since the last blank line or header).
+    block: Vec<u64>
+}
+
+pub struct Sheet {
+    priv ctx: fend.Context
+    /// Whether `ctx` holds the variables after all `entries`.
+    priv live: bool = false
+    priv entries: Vec<Entry> = []
+    /// Sorted by `lines`, all within `entries`.
+    priv checkpoints: Vec<Checkpoint> = []
+    /// Assigned names with the number of lines assigning them.
+    priv vars: Map<str, u64>
+    /// Assigned names with the first line assigning them.
+    priv first_assign: Map<str, u64>
+    pub format: FormatOptions = FormatOptions {}
+    /// Per-line evaluation budget in nanoseconds.
+    pub line_timeout: u64 = 50_000_000
+}
+
+priv const LABEL: regex.Matcher = rx("^[A-Za-z][A-Za-z0-9 _'&/()-]*:\\s*(.+)$")
+priv const ASSIGN: regex.Matcher = rx("^([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*([^=].*)$")
+priv const REF_WORD: regex.Matcher = rx("\\b(?:sum|total|prev|ans|line\\s*\\d+)\\b")
+
+priv const LINE_REF: regex.Matcher = rx("\\bline\\s*(\\d+)\\b")
+
+priv const MAX_WORD_DROPS: u64 = 12
+/// Restoring the state before a line clones the nearest checkpoint and replays at most this many
+/// value lines.
+priv const CHECKPOINT_EVERY: u64 = 16
+
+pub fn Sheet.new() -> Sheet {
+    Sheet { ctx: fend.Context.new(), vars: Map.new(), first_assign: Map.new() }
+}
+
+/// Exchange rates in units per US dollar. USD always works.
+pub fn Sheet.set_rate(mut s: Sheet, currency: str, per_usd: f64) { s.ctx.rates.insert(currency.clone(), per_usd) }
+
+/// Clear cached results (after settings or rates change).
+pub fn Sheet.invalidate(mut s: Sheet) {
+    s.entries.clear()
+    s.checkpoints.clear()
+    s.live = false
+    s.vars.clear()
+    s.first_assign.clear()
+}
+
+/// Evaluate the whole document, reusing cached work for unchanged leading lines.
+pub fn Sheet.evaluate(mut s: Sheet, text: str) -> Vec<LineOutput> {
+    let lines = std.text.split_views(text, "\n")
+    let old = s.entries.len()
+    let reuse: u64 = 0
+    while reuse < old && reuse < lines.len() && s.entries[reuse].src == lines[reuse] { reuse += 1 }
+
+    if reuse < lines.len() || reuse < old {
+        for i in reuse..old { if s.entries[i].assigned is .Some(name) { forget_var(mut s.vars, name) } }
+        s.entries.truncate(reuse)
+        s.checkpoints.retain { c => c.lines <= reuse }
+        if !s.live || reuse != old { s.restore(reuse) }
+
+        let cur = Cursor { prev: last_value(s.entries), block: block_at(s.entries, reuse) }
+        for i in reuse..lines.len() {
+            let entry = s.eval_line(i, lines[i].to_owned(), mut cur)
+            s.entries.push(move entry)
+            if s.entries.len() % CHECKPOINT_EVERY == 0 {
+                s.checkpoints.push(Checkpoint { lines: s.entries.len(), vars: s.ctx.vars.clone(), grid: true })
+            }
+        }
+        s.live = true
+        s.first_assign.clear()
+        for i in 0..s.entries.len() {
+            if s.entries[i].assigned is .Some(name) {
+                if !s.first_assign.contains(name) { s.first_assign.insert(name.clone(), i) }
+            }
+        }
+    }
+    [e.out.clone() for e in s.entries]
+}
+
+priv fn forget_var(mut vars: Map<str, u64>, name: str) {
+    let n = vars.get(name) ?? 0
+    if n > 1 { vars.insert(name.clone(), n - 1) } else { let _ = vars.remove(name) }
+}
+
+priv fn last_value(entries: Vec<Entry>) -> Option<u64> {
+    let i = entries.len()
+    while i > 0 {
+        i -= 1
+        if entries[i].out.kind is .Value { return .Some(i) }
+    }
+    .None
+}
+
+/// Value lines of the block containing line `idx`, before it.
+priv fn block_at(entries: Vec<Entry>, idx: u64) -> Vec<u64> {
+    let start = idx
+    while start > 0 && !(entries[start - 1].out.kind is .Blank | .Header) { start -= 1 }
+    [i for i in start..idx if entries[i].in_block]
+}
+
+/// Bring `ctx` to the state after the first `lines` lines, keeping a checkpoint there so further
+/// edits of the same line start from it directly.
+priv fn Sheet.restore(mut s: Sheet, lines: u64) {
+    s.rebuild(lines)
+    if lines == 0 { return }
+    let n = s.checkpoints.len()
+    if n > 0 && s.checkpoints[n - 1].lines == lines { return }
+    s.checkpoints.retain { c => c.grid }
+    s.checkpoints.push(Checkpoint { lines, vars: s.ctx.vars.clone(), grid: false })
+}
+
+/// Set `ctx` to the nearest checkpoint plus a replay of the lines after it.
+priv fn Sheet.rebuild(mut s: Sheet, lines: u64) {
+    let n = s.checkpoints.len()
+    while n > 0 && s.checkpoints[n - 1].lines > lines { n -= 1 }
+    let from: u64 = 0
+    if n == 0 {
+        s.ctx.vars = Map.new()
+    } else {
+        from = s.checkpoints[n - 1].lines
+        s.ctx.vars = s.checkpoints[n - 1].vars.clone()
+    }
+    for i in from..lines {
+        if s.entries[i].program is .Some(program) {
+            // It succeeded within its deadline before; evaluation is deterministic.
+            let _ = try fend.evaluate(program, mut s.ctx, fend.NEVER)
+        }
+    }
+}
+
+/// fend variable holding the value of line `idx` (0-based).
+priv fn line_var(idx: u64) -> str { "_l${idx + 1}" }
+
+/// `line 3` as the variable of that line. A line without a value keeps its reference, which then
+/// fails to evaluate.
+priv fn line_refs(s: str, entries: Vec<Entry>) -> str {
+    replace_all(LINE_REF, s) { c =>
+        let n = std.num.parse_u64(group(c, s, 1)) ?? 0
+        if n >= 1 && n <= entries.len() && entries[n - 1].out.kind is .Value { line_var(n - 1) } else { group(c, s, 0) }
+    }
+}
+
+priv struct Parts {
+    name: Option<str>
+    expr: str
+}
+
+/// `name = expr`, or just an expression.
+priv fn split_assignment(line: str) -> Parts {
+    if line.contains("=") {
+        if ASSIGN.captures(line) is .Some(c) {
+            return Parts { name: .Some(group(c, line, 1)), expr: group(c, line, 2).trim() }
+        }
+    }
+    Parts { name: .None, expr: line.clone() }
+}
+
+/// Evaluate line `idx`; `entries` holds exactly the lines before it.
+priv fn Sheet.eval_line(mut s: Sheet, idx: u64, move raw: str, mut cur: Cursor) -> Entry {
+    let line = strip_comment(raw).trim()
+    if line.is_empty() {
+        if raw.trim_view().is_empty() {
+            cur.block.clear()
+            return Entry { src: move raw, out: LineOutput { kind: .Blank } }
+        }
+        return Entry { src: move raw, out: LineOutput { kind: .Comment } }
+    }
+    if line.starts_with("#") {
+        cur.block.clear()
+        return Entry { src: move raw, out: LineOutput { kind: .Header } }
+    }
+    if line.contains(":") {
+        if LABEL.captures(line) is .Some(c) { line = group(c, line, 1).trim() }
+    }
+    let parts = split_assignment(line)
+    let expr = move parts.expr
+    let name = move parts.name
+    if !looks_computable(expr, name is .Some(_), { w => !s.vars.is_empty() && s.vars.contains_str(w) }) {
+        return Entry { src: move raw, out: LineOutput { kind: .Text } }
+    }
+
+    let target = line_var(idx)
+    let summing = uses_sum(expr)
+    let block: Vec<str> = if summing { [line_var(i) for i in cur.block] } else { [] }
+    let prev: Option<str> = if cur.prev is .Some(i) { .Some(line_var(i)) } else { .None }
+    let dropped: Vec<str> = []
+    let last_error: str = ""
+
+    for _ in 0..=MAX_WORD_DROPS {
+        let rewritten = line_refs(rewrite(expr, prev, block), s.entries)
+        let program = match name {
+            .Some(v) => "$v = ($rewritten); $target = $v"
+            .None => "$target = ($rewritten)"
+        }
+
+        // fend changes the variables only through assignments (after their right side evaluated)
+        // and by setting `_`/`ans` at the end. Without `=`/`;` in the user's part, a failed
+        // evaluation leaves them untouched unless it was interrupted late (or had no output), so
+        // evaluate in place and rebuild only in those rare cases.
+        let in_place = !rewritten.contains("=") && !rewritten.contains(";")
+        let saved: Option<Map<str, fend.Value>> = if in_place { .None } else { .Some(s.ctx.vars.clone()) }
+        let deadline = std.perf.now_ns() + s.line_timeout
+        let result = try fend.evaluate(program, mut s.ctx, deadline)
+        let ok = result is .Ok(spans) && !spans.is_empty()
+        if !ok {
+            if move saved is .Some(vars) {
+                s.ctx.vars = move vars
+            } else if result is .Ok(_) || std.perf.now_ns() > deadline {
+                s.rebuild(idx)
+            }
+        }
+
+        match result {
+            .Ok(spans) => {
+                if !ok { return Entry { src: move raw, out: LineOutput { kind: .Text }, dropped: move dropped } }
+                cur.prev = .Some(idx)
+                if !summing { cur.block.push(idx) }
+                if name is .Some(v) { s.vars.insert(v.clone(), (s.vars.get(v) ?? 0) + 1) }
+                let text = format_result(spans, s.format)
+                return Entry {
+                    src: move raw
+                    out: LineOutput { kind: .Value, result: .Some(move text) }
+                    program: .Some(move program)
+                    assigned: move name
+                    in_block: !summing
+                    dropped: move dropped
+                }
+            }
+            .Err(e) => {
+                last_error = e.text()
+                // Drop words fend doesn't know ("for", "lunch", …) and retry.
+                let word: str = if e is .UnknownIdent(w) { before_quote(w) } else { "" }
+                if word.is_empty() || word.starts_with("_l") { break }
+                let next = drop_word(expr, word) ?? ""
+                if !has_ascii_alnum(next) { break }
+                expr = move next
+                dropped.push(move word)
+            }
+        }
+    }
+    let raw_bytes: [u8] = raw
+    let kind: LineKind = .Text
+    for c in raw_bytes { if c >= '0' && c <= '9' { kind = .Error } }
+    Entry { src: move raw, out: LineOutput { kind, error: .Some(move last_error) }, dropped: move dropped }
+}
+
+/// `don't` is looked up up to its apostrophe.
+priv fn before_quote(w: str) -> str { piece(w, 0, w.find("'") ?? w.len()) }
+
+priv fn has_ascii_alnum(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if std.text.is_ascii_alnum(c) { return true } }
+    false
+}
+
+/// Plain prose isn't evaluated at all.
+pub fn looks_computable(expr: str, is_assignment: bool, is_var: str -> bool) -> bool {
+    if is_assignment { return true }
+    let b: [u8] = expr
+    let word: u64 = 0
+    let at: u64 = 0
+    while at <= b.len() {
+        let len: u64 = 1
+        let in_word = false
+        if at < b.len() {
+            let c = b[at]
+            if c < 128 {
+                in_word = c == '_' || std.text.is_ascii_alpha(c)
+                if !in_word && ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '*' || c == '/' || c == '^'
+                    || c == '(' || c == ')' || c == '%' || c == '$') { return true }
+            } else {
+                let wide = std.text.scalar_at(expr, at)
+                if wide == 0x20ac || wide == 0xa3 || wide == 0xa5 { return true }
+                len = scalar_len(wide)
+                in_word = is_word(wide)
+            }
+        }
+        if !in_word {
+            if at > word && is_var(piece(expr, word, at)) { return true }
+            word = at + len
+        }
+        at += len
+    }
+    regex.is_match(REF_WORD, expr)
+}
+
+priv fn scalar_len(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
+
+/// Letters, digits and `_` in any script.
+priv fn is_word(c: u32) -> bool {
+    if c < 128 { return c == '_' || std.text.is_ascii_alnum(c.to_u8()) }
+    std.text.is_alphanumeric(std.text.Char(c))
+}
+
+pub fn strip_comment(s: str) -> view str { s[..s.find("//") ?? s.len()] }
+
+/// Remove the first whole-word occurrence of `word` and tidy the spaces.
+priv fn drop_word(expr: str, word: str) -> Option<str> {
+    let from: u64 = 0
+    loop {
+        let at = expr.find_from(word, from) ?? std.u64.MAX
+        if at == std.u64.MAX { return .None }
+        let end = at + word.len()
+        let clear_before = at == 0 || !is_word(std.text.scalar_at(expr, std.text.char_start_before(expr, at)))
+        let clear_after = end == expr.len() || !is_word(std.text.scalar_at(expr, end))
+        if clear_before && clear_after {
+            let joined = "${expr[..at]} ${expr[end..]}"
+            let out: str = ""
+            for part in joined.split(" ") {
+                let p = part.trim()
+                if p.is_empty() { continue }
+                if !out.is_empty() { out.push(" ") }
+                out.push(p)
+            }
+            return .Some(move out)
+        }
+        from = end
+        continue
+    }
+}
+
+/// Syntax tokens of line `idx` (0-based) whose text is `line`, using what the last `evaluate`
+/// learned about it (prose or calculation, dropped words, variables assigned so far). Falls back
+/// to the static rules when `line` differs from the evaluated text.
+pub fn Sheet.highlight_line(s: Sheet, idx: u64, line: str) -> Vec<Token> {
+    let known = idx < s.entries.len() && s.entries[idx].src == line
+    let kind: Option<LineKind> = if known { .Some(s.entries[idx].out.kind) } else { .None }
+    let none: Vec<str> = []
+    tokenize(line, kind, if known { s.entries[idx].dropped } else { none }) { w =>
+        let first = s.first_assign.get(w) ?? std.u64.MAX
+        first <= idx
+    }
+}

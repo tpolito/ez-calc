@@ -1,0 +1,365 @@
+/// Draws the window.
+namespace app
+
+pub fn State.theme(s: State) -> ui.tokens.Theme { if s.dark() { .Dark } else { .Light } }
+
+priv fn State.font(s: State) -> ui.Font { ui.Font.sized(s.settings.font_size.to_f32(), ui.FACE_MONO) }
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = palette(s.dark())
+    let vp = v.vp()
+    let m = Metrics { cell: v.measure_text("0000000000", s.font()) / 10.0, w: vp.w, h: vp.h }
+    let root = v.style(ui.Style { bg: .Some(p.bg) })
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        let clip = v.style(ui.Style { clip_children: true })
+        v.col(EDITOR, ui.Box { h: .Fixed(s.text_height(m)), style: clip }) { mut v => draw_text(s, m, p, mut v) }
+        v.on_input { move e => if wants(s, e) { .Send(.Input { e: move e, m }) } else { .Pass } }
+        v.col("below", ui.Box { h: .Fill, justify: .End }) { mut v => footer(s, p, mut v) }
+        if s.search is .Some(q) { search_bar(s, q, p, mut v) }
+        match s.dialog {
+            .None => {}
+            .Settings => overlay(s, p, "Settings", 460.0, mut v) { mut v => settings_panel(s, p, mut v) }
+            .Reference => overlay(s, p, "Reference", 760.0, mut v) { mut v => reference_panel(s, p, m, mut v) }
+        }
+    }
+    shortcuts(mut v)
+}
+
+/// Declared by the window and again by an open dialog, which shuts out the window's own.
+priv fn shortcuts(mut v: ui.View<Msg>) {
+    v.key(ui.KeyIn.F { n: 1 }, ui.Mods {}, .Open(.Reference))
+    v.key(ui.KeyIn.Char { ch: ',' }, ui.Mods { cmd: true }, .Open(.Settings))
+    v.key(ui.KeyIn.Char { ch: 'q' }, ui.Mods { cmd: true }, .Quit)
+}
+
+priv fn mono(font: ui.Font, color: ui.Color, at: ui.Rect) -> ui.PaintText {
+    ui.PaintText { at, color, font }
+}
+
+priv fn draw_text(s: State, m: Metrics, p: Palette, mut v: ui.View<Msg>) {
+    let t: view str = s.ed.text
+    let line_h = s.line_height()
+    let left = s.gutter(m.cell)
+    let height = s.text_height(m)
+    let font = s.font()
+    let small = ui.Font.sized(s.settings.font_size.to_f32() * 0.85, ui.FACE_MONO)
+    let l = s.ed.layout
+    let first = (s.scroll / line_h).to_u64()
+    let last = std.num.min(((s.scroll + height) / line_h).to_u64() + 1, l.row_count())
+    if first >= last { return }
+    let selection = s.ed.selection()
+    let caret = s.block_caret()
+    let caret_cell = l.cell(t, caret)
+    let caret_line = l.line_at(s.ed.caret)
+    let searching: Vec<pad.Range> = if s.search is .Some(q) { pad.find_all(t, q) } else { [] }
+
+    if t.is_empty() {
+        let hint = ui.Rect { x: left, y: 4.0, w: m.w - left, h: line_h }
+        let _ = v.paint_text("Type a calculation… e.g. $$10 for lunch + 15% tip", mono(font, p.muted.with_alpha(0.6), hint))
+    }
+    let line = l.line_of_row(first)
+    while line < l.line_count() && l.rows[line] < last {
+        let range = l.line_range(t, line)
+        let parts = pad.breaks(t, range, l.cols)
+        let text = pad.piece(t, range.from, range.to)
+        let top = l.rows[line].to_f32() * line_h - s.scroll + 4.0
+        if s.settings.line_numbers {
+            let on = line == caret_line
+            let w = std.text.decimal_len(line + 1).to_f32() * m.cell * 0.85
+            let at = ui.Rect { x: left - 2.0 * m.cell - w, y: top, w: w + m.cell, h: line_h }
+            let _ = v.paint_text("${line + 1}", mono(small, if on { p.text } else { p.muted.with_alpha(0.55) }, at))
+        }
+        let tokens = s.sheet.highlight_line(line, text)
+        for i in 0..parts.len() {
+            let from = parts[i]
+            let to = if i + 1 < parts.len() { parts[i + 1] } else { range.to }
+            let y = top + i.to_f32() * line_h
+            if y + line_h < 0.0 || y > height { continue }
+            let row = RowBox { t, from, to, x: left, y, cell: m.cell, h: line_h }
+            // The selection reaches past the end of a line it continues beyond.
+            if s.ed.has_selection() {
+                paint_range(row, selection, i + 1 == parts.len(), p.selection, mut v)
+            }
+            for found in searching { paint_range(row, found, false, p.found, mut v) }
+            paint_tokens(row, range.from, tokens, font, p, mut v)
+        }
+        if s.pill(line, m) is .Some(pill) {
+            if s.outputs[line].result is .Some(label) {
+                let _ = v.paint_rect(ui.PaintRect { at: pill.at, fill: p.pill, radius: 6.0 })
+                let at = ui.Rect { x: pill.at.x + PILL_PAD, w: pill.at.w, ..pill.at }
+                let _ = v.paint_text(label, mono(font, p.text, at))
+            }
+        }
+        line += 1
+    }
+    draw_caret(s, caret, caret_cell, left, m, p, mut v)
+    draw_scrollbar(s, height, m, p, mut v)
+}
+
+/// One screen row of text.
+priv struct RowBox {
+    t: view str
+    from: u64
+    to: u64
+    x: f32
+    y: f32
+    cell: f32
+    h: f32
+}
+
+priv fn paint_range(r: RowBox, range: pad.Range, open_end: bool, color: ui.Color, mut v: ui.View<Msg>) {
+    let from = std.num.max(range.from, r.from)
+    let to = std.num.min(range.to, r.to)
+    let beyond = open_end && range.to > r.to && range.from <= r.to
+    if from > to || (from == to && !beyond) { return }
+    let x = r.x + pad.text_cols(r.t, r.from, from).to_f32() * r.cell
+    let w = pad.text_cols(r.t, from, to).to_f32() * r.cell + (if beyond { r.cell * 0.6 } else { 0.0 })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: r.y, w, h: r.h }, fill: color, radius: 2.0 })
+}
+
+/// The row's text, coloured by `tokens`, whose offsets count from `line`.
+priv fn paint_tokens(r: RowBox, line: u64, tokens: Vec<engine.Token>, font: ui.Font, p: Palette, mut v: ui.View<Msg>) {
+    let at = r.from
+    let col: u64 = 0
+    let k: u64 = 0
+    while at < r.to {
+        while k < tokens.len() && line + tokens[k].to <= at { k += 1 }
+        let end = r.to
+        let color = p.text
+        let bold = false
+        if k < tokens.len() {
+            let from = line + tokens[k].from
+            if from <= at {
+                end = std.num.min(line + tokens[k].to, r.to)
+                color = p.token(tokens[k].kind)
+                bold = tokens[k].kind is .Header
+            } else {
+                end = std.num.min(from, r.to)
+            }
+        }
+        let text = pad.piece(r.t, at, end)
+        let cols = pad.text_cols(r.t, at, end)
+        let x = r.x + col.to_f32() * r.cell
+        let place = ui.Rect { x, y: r.y, w: (cols + 2).to_f32() * r.cell, h: r.h }
+        let _ = v.paint_text(text, mono(font, color, place))
+        // No bold monospace face is registered: print headers twice, half a pixel apart.
+        if bold { let _ = v.paint_text(text, mono(font, color, ui.Rect { x: x + 0.5, ..place })) }
+        col += cols
+        at = end
+    }
+}
+
+priv fn draw_caret(s: State, caret: u64, at: pad.Cell, left: f32, m: Metrics, p: Palette, mut v: ui.View<Msg>) {
+    let line_h = s.line_height()
+    let x = left + at.col.to_f32() * m.cell
+    let y = at.row.to_f32() * line_h - s.scroll + 4.0
+    let font = s.font()
+    if s.settings.vim_mode && !(s.vim.mode is .Insert) {
+        let c = pad.char_at(s.ed.text, caret)
+        let shown: u32 = if c < 32 { ' ' } else { c }
+        let block = ui.Rect { x, y: y + 1.0, w: pad.char_cols(shown).to_f32() * m.cell, h: line_h - 2.0 }
+        if !s.focused {
+            let _ = v.paint_rect(ui.PaintRect { at: block, fill: ui.Color.clear(), border_w: 1.0, border_color: p.caret })
+            return
+        }
+        let _ = v.paint_rect(ui.PaintRect { at: block, fill: p.caret })
+        let _ = v.paint_text(std.text.from_scalar(shown), mono(font, p.bg, ui.Rect { x, y, w: 3.0 * m.cell, h: line_h }))
+        return
+    }
+    if !s.composing.is_empty() {
+        let w = pad.text_cols(s.composing, 0, s.composing.len()).to_f32() * m.cell
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h: line_h }, fill: p.surface })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: y + line_h - 3.0, w, h: 1.0 }, fill: p.text })
+        let _ = v.paint_text(s.composing, mono(font, p.text, ui.Rect { x, y, w: w + m.cell, h: line_h }))
+    }
+    if s.focused && s.dialog is .None {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x - 1.0, y: y + 2.0, w: 2.0, h: line_h - 4.0 }, fill: p.caret })
+    }
+}
+
+priv fn draw_scrollbar(s: State, height: f32, m: Metrics, p: Palette, mut v: ui.View<Msg>) {
+    let content = (s.ed.layout.row_count().to_f32() + 0.5) * s.line_height() + 8.0
+    if content <= height { return }
+    let thumb = std.f32.max(height * height / content, 24.0)
+    let y = (height - thumb) * (s.scroll / (content - height))
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: m.w - 7.0, y, w: 4.0, h: thumb }, fill: p.muted.with_alpha(0.45), radius: 2.0 })
+}
+
+// ---- footer and search ----
+
+priv fn footer(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets.xy(8.0, 0.0), overlay: false })
+    let line = v.style(ui.Style { bg: .Some(p.border) })
+    let small = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    v.rect("rule", ui.Box { h: .Fixed(1.0), style: line })
+    v.row("footer", ui.Box { h: .Fixed(FOOTER - 1.0), align: .Center, gap: 8.0, style: bar }) { mut v =>
+        if s.settings.vim_mode {
+            let color = match s.vim.mode {
+                .Normal => p.normal
+                .Insert => p.insert
+                _ => p.visual
+            }
+            let mode = v.style(ui.Style { color: .Some(color), font: ui.Font.sized(11.5, ui.FACE_BOLD) })
+            v.text("mode", s.vim.mode.label(), mode)
+            v.text("pending", s.vim.pending(), small)
+        }
+        v.space()
+        v.text("hint", "click a result to copy", small)
+        let ghost = ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }
+        ui.kit.button(mut v, "settings", "Settings", ghost, s.theme(), .Open(.Settings))
+        ui.kit.button(mut v, "reference", "?", ghost, s.theme(), .Open(.Reference))
+    }
+}
+
+priv fn search_bar(s: State, query: str, p: Palette, mut v: ui.View<Msg>) {
+    let all = pad.find_all(s.ed.text, query)
+    let from = s.ed.selection().from
+    let current: u64 = 0
+    for i in 0..all.len() { if all[i].from == from { current = i + 1 } }
+    let count = if query.is_empty() { "type to find" } else if all.is_empty() { "no matches" } else { "$current of ${all.len()}" }
+    let place = v.style(ui.Style { pad: ui.Insets.all(10.0) })
+    let panel = v.style(ui.Style {
+        bg: .Some(p.surface), border: .Some(p.border), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(12.0, 7.0)
+    })
+    let text = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(13.0, ui.FACE_MONO) })
+    let small = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    v.row("search", ui.Box { style: place }) { mut v =>
+        v.space()
+        v.row("panel", ui.Box { w: .Fixed(300.0), align: .Center, gap: 10.0, style: panel }) { mut v =>
+            v.text("query", "$query▏", text)
+            v.space()
+            v.text("count", count, small)
+        }
+    }
+}
+
+// ---- dialogs ----
+
+priv fn overlay(s: State, p: Palette, title: str, width: f32, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    let vp = v.vp()
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0, if s.dark() { 0.56 } else { 0.36 })) })
+    let panel = v.style(ui.Style {
+        overlay: true, blocks_input: true, bg: .Some(p.surface), border_w: 1.0, border: .Some(p.border), radius: 10.0
+        pad: ui.Insets.all(20.0), clip_children: true
+    })
+    let heading = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let w = std.f32.min(width, vp.w - 32.0)
+    let h = std.f32.min(if width > 500.0 { vp.h - 32.0 } else { 372.0 }, vp.h - 32.0)
+    v.stack("dialog", ui.Box { h: .Fill, style: scrim }) { mut v =>
+        v.rect("backdrop", ui.Box { h: .Fill, style: clear })
+        v.on_click(.CloseDialog)
+        v.decorative()
+        v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 14.0, style: panel }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, .CloseDialog)
+                shortcuts(mut v)
+                v.row("head", ui.Box { align: .Center }) { mut v =>
+                    v.text("title", title, heading)
+                    v.space()
+                    ui.kit.button(mut v, "close", "Close", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme(), .CloseDialog)
+                }
+                body(mut v)
+            }
+        }
+    }
+}
+
+priv fn settings_panel(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let label = v.style(ui.Style { color: .Some(p.text) })
+    let theme = s.theme()
+    let small = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }
+    let choice: u64 = match s.settings.appearance {
+        .System => 0
+        .Light => 1
+        .Dark => 2
+    }
+    v.row("theme", ui.Box { align: .Center }) { mut v =>
+        v.text("name", "Theme", label)
+        v.space()
+        ui.kit.segments(mut v, "pick", ["System", "Light", "Dark"], choice, 220.0, theme) { i => .PickAppearance(i) }
+    }
+    ui.kit.switch(mut v, "numbers", "Line numbers", s.settings.line_numbers, .ToggleLineNumbers, theme)
+    ui.kit.switch(mut v, "vim", "Vim mode", s.settings.vim_mode, .ToggleVim, theme)
+    v.row("size", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        v.text("name", "Font size", label)
+        v.space()
+        ui.kit.button(mut v, "less", "−", small, theme, .FontSize(-1.0))
+        v.text("value", std.text.fmt_f64_fixed(s.settings.font_size, 0), label)
+        ui.kit.button(mut v, "more", "+", small, theme, .FontSize(1.0))
+    }
+    v.row("font", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        v.text("name", "Font family", label)
+        v.space()
+        let field = v.style(ui.Style {
+            pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, bg: .Some(p.bg), color: .Some(p.text), border_w: 1.0, border: .Some(p.border)
+        })
+        let current: str = s.settings.font_family.clone() ?? ""
+        v.field("family", "Font family (empty: default)", current, ui.FieldSpec { w: .Fixed(220.0), style: field }) { move t => .FontFamily(move t) }
+    }
+}
+
+priv fn reference_panel(s: State, p: Palette, m: Metrics, mut v: ui.View<Msg>) {
+    let title = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), pad: ui.Insets { left: 0.0, top: 14.0, right: 0.0, bottom: 2.0, specified: true } })
+    let muted = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let unit = v.style(ui.Style { color: .Some(p.unit), font: ui.Font.sized(12.5, ui.FACE_MONO) })
+    let keys = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    let plain = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+    v.scroll("body", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+        let n: u64 = 0
+        for section in engine.reference() {
+            v.text("title$n", section.title, title)
+            if !section.blurb.is_empty() { v.text("blurb$n", section.blurb, muted) }
+            for item in section.items {
+                n += 1
+                match item {
+                    .Example { expr, result, note } => example(s, p, m, n, expr, result, note, mut v)
+                    .Units { category, units } => {
+                        v.row_ix(n, ui.Box { gap: 12.0 }) { mut v =>
+                            v.text_box("category", category, .Fixed(96.0), .Hug, muted)
+                            v.text_box("units", units, .Fill, .Hug, unit)
+                        }
+                    }
+                    .Key { keys: k, action } => {
+                        v.row_ix(n, ui.Box { gap: 12.0 }) { mut v =>
+                            v.text_box("keys", k, .Fixed(200.0), .Hug, keys)
+                            v.text_box("action", action, .Fill, .Hug, plain)
+                        }
+                    }
+                }
+            }
+            n += 1
+        }
+    }
+}
+
+/// An example with its results, evaluated as a sheet so that its variables and prose are coloured.
+priv fn example(s: State, p: Palette, m: Metrics, n: u64, expr: str, result: str, note: str, mut v: ui.View<Msg>) {
+    let muted = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    let sheet = engine.Sheet.new()
+    let _ = sheet.evaluate(expr)
+    let lines = expr.split("\n")
+    let results = result.split("\n")
+    let size: f32 = 13.0
+    let cell = m.cell * size / s.settings.font_size.to_f32()
+    let h: f32 = 20.0
+    let font = ui.Font.sized(size, ui.FACE_MONO)
+    v.row_ix(n, ui.Box { align: .End, gap: 12.0 }) { mut v =>
+        v.col("code", ui.Box { h: .Fixed(h * lines.len().to_f32()) }) { mut v =>
+            for i in 0..lines.len() {
+                let line = lines[i].clone()
+                let y = i.to_f32() * h
+                let r = RowBox { t: line, from: 0, to: line.len(), x: 0.0, y, cell, h }
+                paint_tokens(r, 0, sheet.highlight_line(i, line), font, p, mut v)
+                if !results[i].is_empty() {
+                    let x = pad.text_cols(line, 0, line.len()).to_f32() * cell + PILL_GAP
+                    let w = pad.text_cols(results[i], 0, results[i].len()).to_f32() * cell + 2.0 * PILL_PAD
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: y + 1.0, w, h: h - 2.0 }, fill: p.pill, radius: 6.0 })
+                    let _ = v.paint_text(results[i], mono(font, p.text, ui.Rect { x: x + PILL_PAD, y, w, h }))
+                }
+            }
+        }
+        if !note.is_empty() { v.text("note", note, muted) }
+    }
+}

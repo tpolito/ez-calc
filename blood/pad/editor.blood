@@ -1,0 +1,368 @@
+/// The text being edited: caret and selection, undo, soft wrapping and search.
+namespace pad
+
+/// One replacement, kept for undo.
+priv struct Change {
+    at: u64
+    removed: str
+    inserted: str
+    /// Selection before the change.
+    anchor: u64
+    caret: u64
+    /// Typing that the next typed character continues.
+    typing: bool
+}
+
+pub struct Editor {
+    pub text: str = ""
+    /// The other end of the selection; equal to `caret` when nothing is selected.
+    pub anchor: u64 = 0
+    pub caret: u64 = 0
+    priv undo: Vec<Change> = []
+    priv redo: Vec<Change> = []
+    /// Sticky column for moving up and down.
+    priv want: Option<u64> = Option<u64>.None
+    pub layout: Layout = Layout {}
+    /// Counts changes to the text.
+    pub edits: u64 = 0
+}
+
+/// Where lines start and how they wrap at `cols` columns (0: no wrapping).
+pub struct Layout {
+    pub cols: u64 = 0
+    /// Byte offset of every line.
+    pub starts: Vec<u64> = [0]
+    /// Screen row of every line, then the number of rows.
+    pub rows: Vec<u64> = [0, 1]
+}
+
+@derive(Copy, Eq, Show)
+pub struct Cell {
+    pub row: u64
+    pub col: u64
+}
+
+pub fn Editor.with_text(move text: str) -> Editor {
+    let e = Editor { text: move text }
+    e.relayout()
+    e
+}
+
+priv fn Editor.relayout(mut e: Editor) { e.layout = Layout.of(e.text, e.layout.cols) }
+
+priv fn Editor.set_text(mut e: Editor, move text: str) {
+    e.text = move text
+    e.edits += 1
+    e.relayout()
+}
+
+/// Wrap at `cols` columns from now on.
+pub fn Editor.wrap(mut e: Editor, cols: u64) {
+    if e.layout.cols == cols { return }
+    e.layout.cols = cols
+    e.relayout()
+}
+
+// ---- layout ----
+
+pub fn Layout.of(t: str, cols: u64) -> Layout {
+    let starts: Vec<u64> = [0]
+    let rows: Vec<u64> = [0]
+    let b: [u8] = t
+    let row: u64 = 0
+    let start: u64 = 0
+    for i in 0..=b.len() {
+        if i < b.len() && b[i] != '\n' { continue }
+        // Bytes are at least as many as columns, except for some wide characters; those are 3 bytes.
+        row += if cols == 0 || i - start <= cols { 1 } else { breaks(t, Range { from: start, to: i }, cols).len() }
+        rows.push(row)
+        if i < b.len() { starts.push(i + 1) }
+        start = i + 1
+    }
+    Layout { cols, starts, rows }
+}
+
+pub fn Layout.line_count(l: Layout) -> u64 { l.starts.len() }
+
+pub fn Layout.row_count(l: Layout) -> u64 { l.rows[l.rows.len() - 1] }
+
+/// The last index whose value is at most `x`; values ascend and start at most at `x`.
+priv fn last_at_most(v: Vec<u64>, count: u64, x: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = count
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if v[mid] <= x { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Layout.line_at(l: Layout, p: u64) -> u64 { last_at_most(l.starts, l.starts.len(), p) }
+
+/// The line shown on screen row `row`.
+pub fn Layout.line_of_row(l: Layout, row: u64) -> u64 { last_at_most(l.rows, l.starts.len(), row) }
+
+pub fn Layout.line_range(l: Layout, t: str, line: u64) -> Range {
+    Range { from: l.starts[line], to: if line + 1 < l.starts.len() { l.starts[line + 1] - 1 } else { t.len() } }
+}
+
+/// Screen columns of a character.
+pub fn char_cols(c: u32) -> u64 { if c == '\t' { 4 } else if c < 128 { 1 } else { std.text.char_width(std.text.Char(c)) } }
+
+pub fn text_cols(t: str, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    let p = from
+    while p < to {
+        n += char_cols(char_at(t, p))
+        p = next_char(t, p)
+    }
+    n
+}
+
+/// Start offsets of the screen rows of one line, broken after the last blank that fits.
+pub fn breaks(t: str, line: Range, cols: u64) -> Vec<u64> {
+    let out: Vec<u64> = [line.from]
+    if cols == 0 { return out }
+    let start = line.from
+    let used: u64 = 0
+    let blank: u64 = 0
+    let p = line.from
+    while p < line.to {
+        let c = char_at(t, p)
+        let w = char_cols(c)
+        if used + w > cols && p > start {
+            start = if blank > start { blank } else { p }
+            out.push(start)
+            used = text_cols(t, start, p)
+        }
+        used += w
+        p = next_char(t, p)
+        if c == ' ' || c == '\t' { blank = p }
+    }
+    out
+}
+
+/// Screen position of an offset.
+pub fn Layout.cell(l: Layout, t: str, p: u64) -> Cell {
+    let line = l.line_at(p)
+    let parts = breaks(t, l.line_range(t, line), l.cols)
+    let i = last_at_most(parts, parts.len(), p)
+    Cell { row: l.rows[line] + i, col: text_cols(t, parts[i], p) }
+}
+
+/// The offset nearest to a screen position.
+pub fn Layout.offset(l: Layout, t: str, at: Cell) -> u64 {
+    if at.row >= l.row_count() { return t.len() }
+    let line = l.line_of_row(at.row)
+    let range = l.line_range(t, line)
+    let parts = breaks(t, range, l.cols)
+    let i = at.row - l.rows[line]
+    // A wrapped row ends before its last character: the offset after it is on the next row.
+    let end = if i + 1 < parts.len() { prev_char(t, parts[i + 1]) } else { range.to }
+    let p = parts[i]
+    let col: u64 = 0
+    while p < end {
+        let w = char_cols(char_at(t, p))
+        if col + (w + 1) / 2 > at.col { break }
+        col += w
+        p = next_char(t, p)
+    }
+    p
+}
+
+// ---- selection ----
+
+pub fn Editor.selection(e: Editor) -> Range {
+    Range { from: std.num.min(e.anchor, e.caret), to: std.num.max(e.anchor, e.caret) }
+}
+
+pub fn Editor.has_selection(e: Editor) -> bool { e.anchor != e.caret }
+
+pub fn Editor.selected(e: Editor) -> str {
+    let r = e.selection()
+    piece(e.text, r.from, r.to)
+}
+
+pub fn Editor.select(mut e: Editor, r: Range, reversed: bool) {
+    e.anchor = if reversed { r.to } else { r.from }
+    e.caret = if reversed { r.from } else { r.to }
+    e.want = .None
+}
+
+/// Put the caret at `p`, extending the selection if `extend`.
+pub fn Editor.move_to(mut e: Editor, p: u64, extend: bool) {
+    e.caret = floor_boundary(e.text, p)
+    if !extend { e.anchor = e.caret }
+    e.want = .None
+}
+
+@derive(Copy, Eq)
+pub enum Step { Left, Right, WordLeft, WordRight, LineStart, LineEnd, Up(u64), Down(u64), Start, End }
+
+pub fn Editor.step(mut e: Editor, s: Step, extend: bool) {
+    let r = e.selection()
+    // Without Shift, left and right leave a selection at its edge.
+    if !extend && e.has_selection() && s is .Left | .Right {
+        e.move_to(if s is .Left { r.from } else { r.to }, false)
+        return
+    }
+    let p = match s {
+        .Left => prev_char(e.text, e.caret)
+        .Right => next_char(e.text, e.caret)
+        .WordLeft => prev_word_start(e.text, e.caret, false)
+        .WordRight => {
+            let q = e.caret
+            while q < e.text.len() && class_at(e.text, q, false) == 0 { q = next_char(e.text, q) }
+            let c = class_at(e.text, q, false)
+            while q < e.text.len() && class_at(e.text, q, false) == c { q = next_char(e.text, q) }
+            q
+        }
+        .LineStart => {
+            // First to the text, then to the margin.
+            let text = first_non_blank(e.text, e.caret)
+            if e.caret == text { line_start(e.text, e.caret) } else { text }
+        }
+        .LineEnd => line_end(e.text, e.caret)
+        .Start => 0
+        .End => e.text.len()
+        .Up(n) | .Down(n) => {
+            let at = e.layout.cell(e.text, e.caret)
+            let col = e.want ?? at.col
+            let last = e.layout.row_count() - 1
+            let up = s is .Up(_)
+            let q = if up && at.row == 0 { 0 } else if !up && at.row == last { e.text.len() } else {
+                let row = if up { at.row - std.num.min(n, at.row) } else { std.num.min(at.row + n, last) }
+                e.layout.offset(e.text, Cell { row, col })
+            }
+            e.move_to(q, extend)
+            e.want = .Some(col)
+            return
+        }
+    }
+    e.move_to(p, extend)
+}
+
+/// Select the word, or the line, at `p` (double and triple click).
+pub fn Editor.select_word(mut e: Editor, p: u64) {
+    let r = word_object(e.text, p, true, false)
+    if r.from == r.to { e.move_to(p, false) } else { e.select(r, false) }
+}
+
+pub fn Editor.select_line(mut e: Editor, p: u64) {
+    e.select(Range { from: line_start(e.text, p), to: next_char(e.text, line_end(e.text, p)) }, false)
+}
+
+// ---- edits ----
+
+/// Replace `at` with `with` and put the caret after it.
+pub fn Editor.replace(mut e: Editor, at: Range, with: str) { e.change(at, with, false) }
+
+/// Type over the selection. Consecutive characters undo together.
+pub fn Editor.type_text(mut e: Editor, with: str) {
+    let single = !with.contains("\n") && next_char(with, 0) == with.len()
+    e.change(e.selection(), with, single)
+}
+
+priv fn Editor.change(mut e: Editor, at: Range, with: str, typing: bool) {
+    if at.from == at.to && with.is_empty() { return }
+    let n = e.undo.len()
+    let last_ends = if n > 0 && e.undo[n - 1].typing { e.undo[n - 1].at + e.undo[n - 1].inserted.len() } else { std.u64.MAX }
+    if typing && at.from == at.to && last_ends == at.from && !with.starts_with(" ") {
+        e.undo[n - 1].inserted.push(with)
+    } else {
+        e.undo.push(Change {
+            at: at.from
+            removed: piece(e.text, at.from, at.to)
+            inserted: with.clone()
+            anchor: e.anchor
+            caret: e.caret
+            typing
+        })
+    }
+    e.redo.clear()
+    e.set_text(splice(e.text, at, with))
+    e.move_to(at.from + with.len(), false)
+}
+
+pub fn Editor.undo_last(mut e: Editor) -> bool {
+    let .Some(c) = e.undo.try_pop() else { return false }
+    e.set_text(splice(e.text, Range { from: c.at, to: c.at + c.inserted.len() }, c.removed))
+    e.anchor = c.anchor
+    e.caret = c.caret
+    e.want = .None
+    e.redo.push(move c)
+    true
+}
+
+pub fn Editor.redo_last(mut e: Editor) -> bool {
+    let .Some(c) = e.redo.try_pop() else { return false }
+    e.set_text(splice(e.text, Range { from: c.at, to: c.at + c.removed.len() }, c.inserted))
+    e.move_to(c.at + c.inserted.len(), false)
+    // What is typed next is a change of its own.
+    c.typing = false
+    e.undo.push(move c)
+    true
+}
+
+/// Delete the selection, or up to where `s` leads.
+pub fn Editor.delete(mut e: Editor, s: Step) {
+    if !e.has_selection() {
+        let caret = e.caret
+        e.step(s, true)
+        let r = e.selection()
+        e.move_to(caret, false)
+        e.replace(r, "")
+        return
+    }
+    e.replace(e.selection(), "")
+}
+
+// ---- search ----
+
+/// Matches of `query`, ignoring the case of ASCII letters.
+pub fn find_all(t: str, query: str) -> Vec<Range> {
+    let out: Vec<Range> = []
+    if query.is_empty() { return out }
+    let hay = std.text.ascii_lower_str(t)
+    let needle = std.text.ascii_lower_str(query)
+    let from: u64 = 0
+    loop {
+        let at = hay.find_from(needle, from) ?? std.u64.MAX
+        if at == std.u64.MAX { break }
+        out.push(Range { from: at, to: at + needle.len() })
+        from = at + needle.len()
+        continue
+    }
+    out
+}
+
+/// Select the first match at or after `from`, going round at the end (while the query is typed).
+pub fn Editor.search_from(mut e: Editor, query: str, from: u64) -> bool {
+    let all = find_all(e.text, query)
+    if all.is_empty() { return false }
+    let pick: u64 = 0
+    while pick < all.len() && all[pick].from < from { pick += 1 }
+    e.select(all[if pick == all.len() { 0 } else { pick }], false)
+    true
+}
+
+/// Select the next match after the caret, or the previous one, going round at the ends.
+pub fn Editor.search(mut e: Editor, query: str, back: bool) -> bool {
+    let all = find_all(e.text, query)
+    if all.is_empty() { return false }
+    let from = e.selection().from
+    let pick: u64 = 0
+    if back {
+        pick = all.len() - 1
+        for i in 0..all.len() { if all[i].from < from { pick = i } }
+    } else {
+        for i in 0..all.len() {
+            if all[i].from > from {
+                pick = i
+                break
+            }
+        }
+    }
+    e.select(all[pick], false)
+    true
+}

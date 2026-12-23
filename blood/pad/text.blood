@@ -1,0 +1,331 @@
+/// UTF-8 aware text helpers and vim motions over byte offsets.
+///
+/// Every function takes and returns offsets on character boundaries.
+namespace pad
+
+priv const NEWLINE: u8 = '\n'
+
+/// An owned copy of `s[from..to]`.
+pub fn piece(s: str, from: u64, to: u64) -> str {
+    let part: view str = s[from..to]
+    part.to_owned()
+}
+
+priv fn is_continuation(b: u8) -> bool { (b & 0xc0) == 0x80 }
+
+/// Offset of the character after the one at `p` (or the end).
+pub fn next_char(t: str, p: u64) -> u64 {
+    if p >= t.len() { return t.len() }
+    let q = p + 1
+    while q < t.len() && is_continuation(t.byte(q)) { q += 1 }
+    q
+}
+
+/// Offset of the character before `p` (or 0).
+pub fn prev_char(t: str, p: u64) -> u64 {
+    if p == 0 { return 0 }
+    floor_boundary(t, std.num.min(p, t.len()) - 1)
+}
+
+/// The character at `p`, 0 at the end.
+pub fn char_at(t: str, p: u64) -> u32 { if p >= t.len() { 0 } else { std.text.scalar_at(t, p) } }
+
+/// Round down to a character boundary within the text.
+pub fn floor_boundary(t: str, p: u64) -> u64 {
+    if p >= t.len() { return t.len() }
+    let q = p
+    while q > 0 && is_continuation(t.byte(q)) { q -= 1 }
+    q
+}
+
+pub fn line_start(t: str, p: u64) -> u64 {
+    let b: [u8] = t
+    let q = p
+    while q > 0 && b[q - 1] != NEWLINE { q -= 1 }
+    q
+}
+
+/// Offset of the line's newline (or the end on the last line).
+pub fn line_end(t: str, p: u64) -> u64 {
+    let b: [u8] = t
+    let q = p
+    while q < b.len() && b[q] != NEWLINE { q += 1 }
+    q
+}
+
+pub fn line_index(t: str, p: u64) -> u64 {
+    let b: [u8] = t
+    let n: u64 = 0
+    for i in 0..p { if b[i] == NEWLINE { n += 1 } }
+    n
+}
+
+pub fn line_count(t: str) -> u64 { line_index(t, t.len()) + 1 }
+
+/// Start of line `idx`, at most the last one.
+pub fn line_start_of(t: str, idx: u64) -> u64 {
+    let b: [u8] = t
+    let left = idx
+    let start: u64 = 0
+    for i in 0..b.len() {
+        if left == 0 { break }
+        if b[i] == NEWLINE {
+            start = i + 1
+            left -= 1
+        }
+    }
+    start
+}
+
+/// Column of `p` in characters.
+priv fn col_of(t: str, p: u64) -> u64 {
+    let n: u64 = 0
+    let q = line_start(t, p)
+    while q < p {
+        q = next_char(t, q)
+        n += 1
+    }
+    n
+}
+
+/// Offset of column `col` on the line starting at `ls`, stopping at the line's last character.
+priv fn offset_for_col(t: str, ls: u64, col: u64) -> u64 {
+    let end = line_end(t, ls)
+    let p = ls
+    let left = col
+    while left > 0 {
+        let n = next_char(t, p)
+        if n >= end { break }
+        p = n
+        left -= 1
+    }
+    p
+}
+
+/// First non-blank character of the line containing `p` (its end if there's none).
+pub fn first_non_blank(t: str, p: u64) -> u64 {
+    let q = line_start(t, p)
+    while q < t.len() && (t.byte(q) == ' ' || t.byte(q) == '\t') { q += 1 }
+    q
+}
+
+/// Clamp a caret for Normal mode: on a character, never past the line's last one.
+pub fn clamp_normal(t: str, at: u64) -> u64 {
+    let p = floor_boundary(t, at)
+    if p >= line_end(t, p) { last_char(t, p) } else { p }
+}
+
+/// Last character of the line containing `p`, or its start when empty.
+priv fn last_char(t: str, p: u64) -> u64 {
+    let start = line_start(t, p)
+    let end = line_end(t, p)
+    if end > start { prev_char(t, end) } else { start }
+}
+
+/// 0 = blank, 1 = punctuation, 2 = word. For `big` WORDs everything that isn't blank is the same.
+priv fn class_at(t: str, p: u64, big: bool) -> u8 {
+    let c = char_at(t, p)
+    if c == 0 || std.text.is_whitespace(std.text.Char(c)) { return 0 }
+    if big || c == '_' || std.text.is_alphanumeric(std.text.Char(c)) { 2 } else { 1 }
+}
+
+/// Empty lines are a stop for word motions.
+priv fn is_empty_line(t: str, p: u64) -> bool { p < t.len() && t.byte(p) == NEWLINE && line_start(t, p) == p }
+
+/// `w`
+pub fn next_word_start(t: str, from: u64, big: bool) -> u64 {
+    let p = from
+    let start = class_at(t, p, big)
+    if start != 0 { while p < t.len() && class_at(t, p, big) == start { p = next_char(t, p) } }
+    while p < t.len() && class_at(t, p, big) == 0 {
+        let newline = t.byte(p) == NEWLINE
+        p = next_char(t, p)
+        if newline && is_empty_line(t, p) { return p }
+    }
+    p
+}
+
+/// `e`: the last character of the current or next word.
+pub fn next_word_end(t: str, from: u64, big: bool) -> u64 {
+    let p = next_char(t, from)
+    while p < t.len() && class_at(t, p, big) == 0 { p = next_char(t, p) }
+    if p >= t.len() { return prev_char(t, t.len()) }
+    while !is_word_end(t, p, big) { p = next_char(t, p) }
+    p
+}
+
+priv fn is_word_end(t: str, p: u64, big: bool) -> bool {
+    let c = class_at(t, p, big)
+    let n = next_char(t, p)
+    c != 0 && (n >= t.len() || class_at(t, n, big) != c)
+}
+
+/// `b`
+pub fn prev_word_start(t: str, from: u64, big: bool) -> u64 {
+    if from == 0 { return 0 }
+    let p = prev_char(t, from)
+    while p > 0 && class_at(t, p, big) == 0 {
+        if is_empty_line(t, p) { return p }
+        p = prev_char(t, p)
+    }
+    let c = class_at(t, p, big)
+    if c == 0 { return p }
+    while p > 0 && class_at(t, prev_char(t, p), big) == c { p = prev_char(t, p) }
+    p
+}
+
+@derive(Copy, Eq, Show)
+pub struct Range {
+    pub from: u64
+    pub to: u64
+}
+
+/// The run of class `c` around `r`, limited to a line.
+priv fn grow(t: str, r: Range, c: u8, start: u64, end: u64, big: bool) -> Range {
+    let from = r.from
+    let to = r.to
+    while from > start && class_at(t, prev_char(t, from), big) == c { from = prev_char(t, from) }
+    while to < end && class_at(t, to, big) == c { to = next_char(t, to) }
+    Range { from, to }
+}
+
+/// `iw` / `aw` around `p`, limited to the line.
+pub fn word_object(t: str, p: u64, inner: bool, big: bool) -> Range {
+    let start = line_start(t, p)
+    let end = line_end(t, p)
+    if p >= end { return Range { from: p, to: p } }
+    let c = class_at(t, p, big)
+    let r = grow(t, Range { from: p, to: next_char(t, p) }, c, start, end, big)
+    if inner { return r }
+    if c == 0 {
+        // Blanks and the word after them.
+        if r.to < end { r.to = grow(t, Range { from: r.to, to: r.to }, class_at(t, r.to, big), r.to, end, big).to }
+    } else if r.to < end && class_at(t, r.to, big) == 0 {
+        r.to = grow(t, Range { from: r.to, to: r.to }, 0, r.to, end, big).to
+    } else {
+        r.from = grow(t, Range { from: r.from, to: r.from }, 0, start, r.from, big).from
+    }
+    r
+}
+
+@derive(Copy, Eq)
+priv enum Motion {
+    Left, Right, Up, Down, LineStart, FirstNonBlank, LineEnd
+    /// `gg` and `G`; a count is a line number.
+    FileStart, FileEnd
+    /// `+`/Enter and `-`
+    NextLine, PrevLine
+    WordFwd(bool)
+    WordBack(bool)
+    WordEnd(bool)
+}
+
+@derive(Copy, Eq)
+priv enum MotionKind { Exclusive, Inclusive, Linewise }
+
+priv fn motion_kind(m: Motion) -> MotionKind {
+    match m {
+        .Up | .Down | .FileStart | .FileEnd | .NextLine | .PrevLine => .Linewise
+        .WordEnd(_) | .LineEnd => .Inclusive
+        _ => .Exclusive
+    }
+}
+
+priv fn motion_of(c: u32) -> Option<Motion> {
+    .Some(match c {
+        'h' => .Left
+        'l' | ' ' => .Right
+        'k' => .Up
+        'j' => .Down
+        'w' => .WordFwd(false)
+        'W' => .WordFwd(true)
+        'b' => .WordBack(false)
+        'B' => .WordBack(true)
+        'e' => .WordEnd(false)
+        'E' => .WordEnd(true)
+        '0' => .LineStart
+        '^' => .FirstNonBlank
+        '$' => .LineEnd
+        'G' => .FileEnd
+        '+' | '\n' => .NextLine
+        '-' => .PrevLine
+        _ => return .None
+    })
+}
+
+/// Where a motion lands from `p`. `for_op`: it's the target of an operator, so `l` may reach the
+/// line end and `w` stops at the end of the line. `want` is the sticky column of `j`/`k`, updated
+/// here (`MAX` = end of line). `None` when it can't move at all.
+priv fn apply_motion(t: str, p: u64, m: Motion, count: Option<u64>, mut want: Option<u64>, for_op: bool) -> Option<u64> {
+    let n = std.num.max(count ?? 1, 1)
+    if !(m is .Up | .Down) { want = .None }
+    let q = p
+    match m {
+        .Left => {
+            let start = line_start(t, p)
+            for _ in 0..n {
+                if q <= start { break }
+                q = prev_char(t, q)
+            }
+        }
+        .Right => {
+            let limit = if for_op { line_end(t, p) } else { last_char(t, p) }
+            for _ in 0..n {
+                if q >= limit { break }
+                q = next_char(t, q)
+            }
+        }
+        .Up | .Down | .NextLine | .PrevLine => {
+            let line = line_index(t, p)
+            let last = line_count(t) - 1
+            let back = m is .Up | .PrevLine
+            if line == (if back { 0 } else { last }) { return .None }
+            let target = if back { line - std.num.min(n, line) } else { std.num.min(line + n, last) }
+            let start = line_start_of(t, target)
+            if m is .NextLine | .PrevLine {
+                q = first_non_blank(t, start)
+            } else {
+                let col = want ?? col_of(t, p)
+                want = .Some(col)
+                q = offset_for_col(t, start, col)
+            }
+        }
+        .WordFwd(big) => {
+            for i in 0..n {
+                let before = q
+                q = next_word_start(t, q, big)
+                // `dw` on the last word of a line stops at the end of that line.
+                if for_op && i + 1 == n { q = std.num.min(q, line_end(t, before)) }
+                if q == before { break }
+            }
+        }
+        .WordBack(big) => {
+            for _ in 0..n {
+                if q == 0 { break }
+                q = prev_word_start(t, q, big)
+            }
+        }
+        .WordEnd(big) => {
+            for _ in 0..n {
+                let before = q
+                q = next_word_end(t, q, big)
+                if q == before { break }
+            }
+        }
+        .LineStart => q = line_start(t, p)
+        .FirstNonBlank => q = first_non_blank(t, p)
+        .LineEnd => {
+            want = .Some(std.u64.MAX)
+            q = last_char(t, line_start_of(t, std.num.min(line_index(t, p) + n - 1, line_count(t) - 1)))
+        }
+        .FileStart | .FileEnd => {
+            let last = line_count(t) - 1
+            let line = match count {
+                .Some(c) => std.num.min(std.num.max(c, 1) - 1, last)
+                .None => if m is .FileStart { 0 } else { last }
+            }
+            q = first_non_blank(t, line_start_of(t, line))
+        }
+    }
+    .Some(q)
+}

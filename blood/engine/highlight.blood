@@ -1,0 +1,240 @@
+/// Syntax highlighting: splits a sheet line into coloured tokens, by the same rules and patterns
+/// `sheet.blood` evaluates it with.
+namespace engine
+
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    /// `42`, `1,234.5`, `0xff`, `2e3`, `25k`.
+    Number
+    /// `$ € £ ¥` and ISO codes like `USD`.
+    Currency
+    /// `+ - * / ^ × ÷ = %`, parentheses, and `x` used as "times".
+    Operator
+    /// `to in as of off on per sum total prev ans lineN`.
+    Keyword
+    /// A name assigned (`name = …`) on this or an earlier line.
+    Variable
+    /// A unit or other name fend knows (`kg`, `hours`, `sqrt`, `pi`).
+    Unit
+    /// `Rent:` prefix of a labelled line.
+    Label
+    /// `// …`
+    Comment
+    /// `# …` line.
+    Header
+}
+
+/// Byte range within the line.
+@derive(Copy, Eq, Show)
+pub struct Token {
+    pub from: u64
+    pub to: u64
+    pub kind: TokenKind
+}
+
+/// Tokens of one line without evaluation info; `is_var` tells which words are variables assigned
+/// earlier. Prose yields no tokens apart from a trailing comment.
+pub fn highlight_line(line: str, is_var: str -> bool) -> Vec<Token> {
+    let none: Vec<str> = []
+    tokenize(line, .None, none, is_var)
+}
+
+priv const KEYWORDS: [str; 11] = ["to", "in", "as", "of", "off", "on", "per", "sum", "total", "prev", "ans"]
+priv const CURRENCY_CODES: [str; 28] = [
+    "USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD", "CNY", "HKD", "SGD", "SEK", "NOK", "DKK",
+    "PLN", "CZK", "HUF", "INR", "KRW", "BRL", "MXN", "ZAR", "TRY", "ILS", "THB", "IDR", "MYR", "PHP",
+]
+/// Functions and constants, coloured like units.
+priv const IDENTS: [str; 22] = [
+    "sqrt", "cbrt", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "ln", "log",
+    "log2", "log10", "exp", "abs", "floor", "ceil", "round", "pi", "tau",
+]
+
+priv fn one_of(words: [str], w: str) -> bool {
+    for x in words { if x == w { return true } }
+    false
+}
+
+/// `kind` and `dropped` are what evaluation learned about the line, if it's known.
+priv fn tokenize(raw: str, kind: Option<LineKind>, dropped: Vec<str>, is_var: str -> bool) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let code = strip_comment(raw)
+    let comment = code.len()
+    let has_comment = comment < raw.len()
+    let line = code.trim_view()
+    let start = comment - code.trim_start_view().len()
+    let end = start + line.len()
+
+    if line.is_empty() || kind == .Some(LineKind.Text) {
+        // Prose stays plain.
+    } else if line.starts_with("#") {
+        out.push(Token { from: start, to: end, kind: .Header })
+    } else {
+        tokenize_calc(raw, start, end, kind is .None, dropped, is_var, mut out)
+    }
+    if has_comment { out.push(Token { from: comment, to: raw.trim_end_view().len(), kind: .Comment }) }
+    out
+}
+
+/// `[Label:] [name =] expr`, trimmed, at `raw[start..end]`.
+priv fn tokenize_calc(raw: str, start: u64, end: u64, unknown: bool, dropped: Vec<str>, is_var: str -> bool, mut out: Vec<Token>) {
+    let body: view str = raw[start..end]
+    let label_end: u64 = 0
+    let at = start
+    if LABEL.captures(body) is .Some(c) {
+        if c.get(1) is .Some(g) {
+            label_end = start + body[..g.lo].trim_end().len()
+            at = start + g.lo
+        }
+    }
+    let rest: view str = raw[at..end]
+    let expr_at = at
+    let name: Option<Token> = .None
+    let eq: u64 = 0
+    if ASSIGN.captures(rest) is .Some(c) {
+        if c.get(1) is .Some(n) && c.get(2) is .Some(e) {
+            name = .Some(Token { from: at + n.lo, to: at + n.hi, kind: .Variable })
+            eq = raw.find_from("=", at + n.hi) ?? at
+            expr_at = at + e.lo
+        }
+    }
+    if unknown && !looks_computable(raw[expr_at..end], name is .Some(_), is_var) { return }
+    if label_end > 0 { out.push(Token { from: start, to: label_end, kind: .Label }) }
+    if name is .Some(t) {
+        out.push(t)
+        out.push(Token { from: eq, to: eq + 1, kind: .Operator })
+    }
+    scan_expr(raw[expr_at..end], expr_at, dropped, is_var, mut out)
+}
+
+/// What came before the current position.
+@derive(Copy, Eq)
+priv enum Before {
+    Start
+    Number
+    Unit
+    /// `/` or `^` right after a unit (`km/h`, `m^2`).
+    UnitOp
+    /// `to`/`in`/`as`.
+    Conversion
+    CurrencySymbol
+    Other
+}
+
+priv fn is_operator(c: u32) -> bool {
+    c == '+' || c == '-' || c == '*' || c == '/' || c == '^' || c == '=' || c == '%' || c == '(' || c == ')' || c == 0xd7
+        || c == 0xf7 || c == 0xb7 || c == 0x2212
+}
+
+priv fn scan_expr(expr: str, base: u64, dropped: Vec<str>, is_var: str -> bool, mut out: Vec<Token>) {
+    // Where `in` means inches and `x` means times, as rewrite.blood reads them.
+    let inches: Vec<u64> = []
+    for c in INCH.captures_all(expr) { if c.get(1) is .Some(g) { inches.push(g.hi) } }
+    let times: Vec<u64> = []
+    for c in TIMES_X.captures_all(expr) {
+        if c.get(1) is .Some(g) { times.push(expr.find_from("x", g.hi) ?? expr.len()) }
+    }
+
+    let before: Before = .Start
+    let i: u64 = 0
+    while i < expr.len() {
+        let c = std.text.scalar_at(expr, i)
+        let len = scalar_len(c)
+        if std.text.is_whitespace(std.text.Char(c)) {
+            i += len
+            continue
+        }
+        let digit_next = i + 1 < expr.len() && std.text.is_ascii_digit(expr.byte(i + 1))
+        let end = i + len
+        let kind: Option<TokenKind> = .None
+        if (c >= '0' && c <= '9') || (c == '.' && digit_next) {
+            end = scan_number(expr, i, before is .CurrencySymbol)
+            kind = .Some(.Number)
+            before = .Number
+        } else if c == '$' || c == 0x20ac || c == 0xa3 || c == 0xa5 {
+            kind = .Some(.Currency)
+            before = .CurrencySymbol
+        } else if is_operator(c) {
+            kind = .Some(.Operator)
+            before = if (c == '/' || c == '^') && before is .Unit { .UnitOp } else { .Other }
+        } else if c == '_' || std.text.is_alphabetic(std.text.Char(c)) {
+            while end < expr.len() && is_word(std.text.scalar_at(expr, end)) { end += scalar_len(std.text.scalar_at(expr, end)) }
+            let word = piece(expr, i, end)
+            if dropped.contains(word) {
+                before = .Other
+            } else if word == "in" && inches.contains(i) {
+                kind = .Some(.Unit)
+            } else if word == "line" && line_ref_end(expr, end) > 0 {
+                end = line_ref_end(expr, end)
+                kind = .Some(.Keyword)
+            } else if one_of(KEYWORDS, word) || is_line_ref(word) {
+                kind = .Some(.Keyword)
+            } else if word == "x" && times.contains(i) {
+                kind = .Some(.Operator)
+            } else if is_var(word) {
+                kind = .Some(.Variable)
+            } else if one_of(CURRENCY_CODES, word) {
+                kind = .Some(.Currency)
+            } else if before is .Number | .UnitOp | .Conversion || one_of(IDENTS, word) {
+                kind = .Some(.Unit)
+            }
+            before = match kind {
+                .Some(.Keyword) => if word == "to" || word == "in" || word == "as" { .Conversion } else { .Other }
+                .Some(.Unit | .Currency) => .Unit
+                _ => .Other
+            }
+        } else {
+            before = .Other
+        }
+        if kind is .Some(k) { out.push(Token { from: base + i, to: base + end, kind: k }) }
+        i = end
+    }
+}
+
+/// `line3`
+priv fn is_line_ref(word: str) -> bool {
+    if word.len() < 5 || !word.starts_with("line") { return false }
+    for i in 4..word.len() { if !std.text.is_ascii_digit(word.byte(i)) { return false } }
+    true
+}
+
+priv fn at_or_zero(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
+
+priv fn skip_digits(s: str, from: u64) -> u64 {
+    let i = from
+    while std.text.is_ascii_digit(at_or_zero(s, i)) { i += 1 }
+    i
+}
+
+/// End of the number at `i`: `0xff`, `1,234.5`, `2e-3`, `25k` (and `25m` right after a currency
+/// symbol, like rewrite.blood).
+priv fn scan_number(s: str, i: u64, after_currency: bool) -> u64 {
+    let second = at_or_zero(s, i + 1)
+    if s.byte(i) == '0' && (second == 'x' || second == 'b' || second == 'o') && std.text.is_ascii_hexdigit(at_or_zero(s, i + 2)) {
+        let j = i + 2
+        while std.text.is_ascii_hexdigit(at_or_zero(s, j)) || at_or_zero(s, j) == '_' { j += 1 }
+        return j
+    }
+    let j = skip_digits(s, i)
+    while at_or_zero(s, j) == ',' && std.text.is_ascii_digit(at_or_zero(s, j + 1)) { j = skip_digits(s, j + 1) }
+    if at_or_zero(s, j) == '.' && std.text.is_ascii_digit(at_or_zero(s, j + 1)) { j = skip_digits(s, j + 1) }
+    if at_or_zero(s, j) == 'e' || at_or_zero(s, j) == 'E' {
+        let sign = at_or_zero(s, j + 1)
+        let k = if sign == '+' || sign == '-' { j + 2 } else { j + 1 }
+        if std.text.is_ascii_digit(at_or_zero(s, k)) { j = skip_digits(s, k) }
+    }
+    let c = at_or_zero(s, j)
+    let suffix: u64 = if c == 'b' && at_or_zero(s, j + 1) == 'n' { 2 } else if c == 'k' || c == 'K' { 1 }
+        else if after_currency && (c == 'm' || c == 'M') { 1 } else { 0 }
+    let end = j + suffix
+    if suffix > 0 && (end == s.len() || !is_word(std.text.scalar_at(s, end))) { end } else { j }
+}
+
+/// End of the number after a `line` word ending at `i`, or 0.
+priv fn line_ref_end(s: str, i: u64) -> u64 {
+    let j = i
+    while std.text.is_ascii_space(at_or_zero(s, j)) { j += 1 }
+    let end = skip_digits(s, j)
+    let next = at_or_zero(s, end)
+    if end > j && !(std.text.is_ascii_alnum(next) || next == '_') { end } else { 0 }
+}

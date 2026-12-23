@@ -1,0 +1,630 @@
+namespace fend
+
+/// Variables and exchange rates, kept between evaluations.
+pub struct Context {
+    pub vars: Map<str, Value>
+    /// Units of each currency per US dollar.
+    pub rates: Map<str, f64>
+    /// How deep the running evaluation is nested.
+    priv depth: u64 = 0
+}
+
+/// Deeper nesting fails instead of running out of stack, as `f = x: f(x)` would.
+priv const MAX_DEPTH: u64 = 256
+
+pub fn Context.new() -> Context { Context { vars: Map.new(), rates: Map.new() } }
+
+/// Evaluate `input`, giving up at `deadline` (a `std.perf.now_ns()` time or [[NEVER]]). No spans
+/// means there's nothing to show. Assignments made before a failure stay in `ctx`.
+pub fn evaluate(input: str, mut ctx: Context, deadline: u64) -> Vec<Span> fails { Err } {
+    let spans: Vec<Span> = []
+    if input.is_empty() { return spans }
+    ctx.depth = 0
+    let v = eval_text(input, .None, mut spans, mut ctx, deadline)?
+    v.spans(0, mut spans, false, mut ctx, deadline)?
+    ctx.vars.insert("ans", v.clone())
+    ctx.vars.insert("_", move v)
+    spans
+}
+
+priv fn eval_text(input: str, scope: Option<Box<Scope>>, mut spans: Vec<Span>, mut ctx: Context, deadline: u64) -> Value fails { Err } {
+    let tokens = lex(input, deadline)?
+    match move (try parse(tokens)) {
+        .Ok(e) => eval(e, scope, mut spans, mut ctx, deadline)?
+        .Err(e) => fail .Msg(e.text())
+    }
+}
+
+priv struct Lambda {
+    param: str
+    body: Expr
+    scope: Option<Box<Scope>>
+}
+
+/// A function as a lambda, so that `sin + 1` can become `\x.(sin x) + 1`.
+priv fn as_lambda(move v: Value, scope: Option<Box<Scope>>) -> Lambda fails { Err } {
+    match move v {
+        .Lambda { param, body, scope: own } => Lambda { param, body, scope: move own }
+        .Func(f) => Lambda { param: "x", body: .Call(.Ident(f.name()), .Ident("x")), scope: scope.clone() }
+        _ => fail .Msg("expected a number")
+    }
+}
+
+/// `-1` or `(-1)`: raising a function to it inverts the function.
+priv fn is_minus_one(e: Expr, deadline: u64) -> bool fails { Err } {
+    match e {
+        .Minus(x) => match x {
+            .Lit(v) => v is .Num(n) && n.is_unitless_one(deadline)?
+            _ => false
+        }
+        .Parens(x) => x is .Minus(_) && is_minus_one(x, deadline)?
+        _ => false
+    }
+}
+
+priv fn eval(e: Expr, scope: Option<Box<Scope>>, mut spans: Vec<Span>, mut ctx: Context, deadline: u64) -> Value fails { Err } {
+    check(deadline)?
+    if ctx.depth >= MAX_DEPTH { fail .Msg("expression is nested too deeply") }
+    ctx.depth += 1
+    // A failure ends the whole evaluation, or is caught where nothing deeper continues.
+    let v = eval_node(e, scope, mut spans, mut ctx, deadline)?
+    ctx.depth -= 1
+    v
+}
+
+priv fn eval_node(e: Expr, scope: Option<Box<Scope>>, mut spans: Vec<Span>, mut ctx: Context, deadline: u64) -> Value fails { Err } {
+    match e {
+        .Lit(v) => v.clone()
+        .Ident(name) => resolve_into(name, scope, mut spans, mut ctx, deadline)?
+        .Parens(x) => eval(x, scope, mut spans, mut ctx, deadline)?
+        .Minus(x) => match move (eval(x, scope, mut spans, mut ctx, deadline)?) {
+            .Num(n) => .Num(Number.neg(move n))
+            other => {
+                let f = as_lambda(move other, scope)?
+                .Lambda { param: move f.param, body: .Minus(move f.body), scope: move f.scope }
+            }
+        }
+        .Plus(x) => match move (eval(x, scope, mut spans, mut ctx, deadline)?) {
+            .Num(n) => .Num(move n)
+            other => {
+                let f = as_lambda(move other, scope)?
+                .Lambda { param: move f.param, body: .Plus(move f.body), scope: move f.scope }
+            }
+        }
+        .Inverse(x) => match move (eval(x, scope, mut spans, mut ctx, deadline)?) {
+            .Num(n) => .Num(Number.int(1).div(move n, deadline)?)
+            other => {
+                let f = as_lambda(move other, scope)?
+                .Lambda { param: move f.param, body: .Inverse(move f.body), scope: move f.scope }
+            }
+        }
+        .Factorial(x) => match move (eval(x, scope, mut spans, mut ctx, deadline)?) {
+            .Num(n) => .Num(n.factorial(deadline)?)
+            other => {
+                let f = as_lambda(move other, scope)?
+                .Lambda { param: move f.param, body: .Factorial(move f.body), scope: move f.scope }
+            }
+        }
+        .Bop { .. } => eval_chain(e, scope, mut spans, mut ctx, deadline)?
+        .Apply(a, b) => eval_apply(a, b, scope, mut spans, mut ctx, deadline)?
+        .ApplyMul(a, b) => eval_apply(a, b, scope, mut spans, mut ctx, deadline)?
+        .Call(a, b) => {
+            let f = eval(a, scope, mut spans, mut ctx, deadline)?
+            apply(move f, b, false, scope, mut spans, mut ctx, deadline)?
+        }
+        .As(a, b) => eval_as(a, b, scope, mut spans, mut ctx, deadline)?
+        .Lambda { param, body } => .Lambda { param: param.clone(), body: body.clone(), scope: scope.clone() }
+        .Of { name, of } => member(eval(of, scope, mut spans, mut ctx, deadline)?, name)?
+        .Assign { name, value } => {
+            let v = eval(value, scope, mut spans, mut ctx, deadline)?
+            ctx.vars.insert(name.clone(), v.clone())
+            v
+        }
+        .Equal { equal, a, b } => {
+            let x = eval(a, scope, mut spans, mut ctx, deadline)?
+            let y = eval(b, scope, mut spans, mut ctx, deadline)?
+            .Bool(x.same(y, mut ctx, deadline)? == equal)
+        }
+        .Then(a, b) => {
+            let _ = eval(a, scope, mut spans, mut ctx, deadline)?
+            eval(b, scope, mut spans, mut ctx, deadline)?
+        }
+    }
+}
+
+/// `a + b + c + …` leans left: walk down it with a loop, so that a `sum` of thousands of lines
+/// doesn't need thousands of stack frames.
+priv fn eval_chain(e: Expr, scope: Option<Box<Scope>>, mut spans: Vec<Span>, mut ctx: Context, deadline: u64) -> Value fails { Err } {
+    let links: Vec<view Expr> = []
+    let first: view Expr = e
+    while first is .Bop { a, .. } {
+        links.push(first)
+        first = a
+    }
+    let x = eval(first, scope, mut spans, mut ctx, deadline)?
+    let i = links.len()
+    while i > 0 {
+        i -= 1
+        check(deadline)?
+        if links[i] is .Bop { op, b, .. } { x = eval_bop(op, move x, b, scope, mut spans, mut ctx, deadline)? }
+    }
+    x
+}
+
+priv fn eval_bop(op: Bop, move x: Value, b: Expr, scope: Option<Box<Scope>>, mut spans: Vec<Span>, mut ctx: Context, deadline: u64) -> Value fails { Err } {
+    if op is .Minus && !(x is .Num(_)) {
+        if x is .Date(d) {
+            let n = eval(b, scope, mut spans, mut ctx, deadline)?.number()?
+            return .Date(d.sub(n, deadline)?)
+        }
+        if !(x is .Func(_) | .Lambda { .. }) { fail .Msg("invalid operands for subtraction") }
+        return apply(move x, .Minus(b.clone()), false, scope, mut spans, mut ctx, deadline)?
+    }
+    if op is .Pow && !(x is .Num(_)) && is_minus_one(b, deadline)? {
+        if x is .Func(f) { return .Func(f.inverse()?) }
+        if x is .Lambda { .. } { fail .Msg("inverses of lambda functions are not currently supported") }
+    }
+    let y = eval(b, scope, mut spans, mut ctx, deadline)?
+    if op is .Minus { y = .Num(y.number()?) }
+    if op is .Plus {
+        if x is .Str(s) && y is .Str(t) { return .Str("$s$t") }
+        if x is .Date(d) { return .Date(d.add(y.number()?, deadline)?) }
+    }
+    match move x {
+        .Num(m) => match move y {
+            .Num(n) => .Num(m.op(op, move n, mut ctx, deadline)?)
+            other => {
+                let f = as_lambda(move other, scope)?
+                .Lambda { param: move f.param, body: bop(op, .Lit(.Num(move m)), move f.body), scope: move f.scope }
+            }
+        }
+        other => match move y {
+            .Num(n) => {
+                let f = as_lambda(move other, scope)?
+                .Lambda { param: move f.param, body: bop(op, move f.body, .Lit(.Num(move n))), scope: move f.scope }
+            }
+            _ => fail .Msg("expected a number")
+        }
+    }
+}
+
+priv fn eval_apply(a: Expr, b: Expr, scope: Option<Box<Scope>>, mut spans: Vec<Span>, mut ctx: Context, deadline: u64) -> Value fails { Err } {
+    // Two words may name one unit: `light year`.
+    if a is .Ident(x) && b is .Ident(y) {
+        match move (try query_unit_static("${x}_$y", mut ctx, deadline)) {
+            .Ok(found) => if move found is .Some(v) { return v }
+            .Err(_) => {}
+        }
+    }
+    let f = eval(a, scope, mut spans, mut ctx, deadline)?
+    match b {
+        .Of { name, of } => {
+            if name == "%" {
+                let factor: Value = match move f {
+                    .Num(n) => .Num(n.div(Number.int(100), deadline)?)
+                    other => {
+                        let l = as_lambda(move other, scope)?
+                        .Lambda { param: move l.param, body: .Inverse(move l.body), scope: move l.scope }
+                    }
+                }
+                return apply(move factor, of, true, scope, mut spans, mut ctx, deadline)?
+            }
+            apply(move f, b, true, scope, mut spans, mut ctx, deadline)?
+        }
+        _ => apply(move f, b, true, scope, mut spans, mut ctx, deadline)?
+    }
+}
+
+/// Call `f` with `arg`, or multiply if `f` is a number and `multiply` allows it.
+priv fn apply(move f: Value, arg: Expr, multiply: bool, scope: Option<Box<Scope>>, mut spans: Vec<Span>, mut ctx: Context, deadline: u64) -> Value fails { Err } {
+    match move f {
+        .Num(n) => {
+            let x = eval(arg, scope, mut spans, mut ctx, deadline)?
+            if x is .Dp { return .Style(.DecimalPlaces(n.to_u64(deadline)?)) }
+            if x is .Sf {
+                let count = n.to_u64(deadline)?
+                if count == 0 { fail .Msg("cannot format a number with zero significant figures") }
+                return .Style(.SignificantFigures(count))
+            }
+            if !multiply {
+                let v: Value = .Num(move n)
+                fail .Msg("'${v.text(true, mut ctx, deadline)?}' is not a function")
+            }
+            match move x {
+                .Num(m) => .Num(n.mul(move m, deadline)?)
+                other => {
+                    let l = as_lambda(move other, scope)?
+                    .Lambda { param: move l.param, body: bop(.Mul, .Lit(.Num(move n)), move l.body), scope: move l.scope }
+                }
+            }
+        }
+        .Func(b) => {
+            let x = eval(arg, scope, mut spans, mut ctx, deadline)?
+            call(b, move x, scope, mut spans, mut ctx, deadline)?
+        }
+        .Lambda { param, body, scope: own } => {
+            let inner = Scope { name: move param, expr: arg.clone(), scope: scope.clone(), inner: move own }
+            eval(body, .Some(Box.new(move inner)), mut spans, mut ctx, deadline)?
+        }
+        other => fail .Msg("'${other.text(true, mut ctx, deadline)?}' is not a function or number")
+    }
+}
+
+priv fn call(f: Func, move x: Value, scope: Option<Box<Scope>>, mut spans: Vec<Span>, mut ctx: Context, deadline: u64) -> Value fails { Err } {
+    match f {
+        .Not => {
+            if x is .Bool(b) { return .Bool(!b) }
+            fail .Msg("expected a bool (found ${x.type_name()})")
+        }
+        .Print | .Println => {
+            x.spans(0, mut spans, false, mut ctx, deadline)?
+            if f is .Println { spans.push(Span { text: "\n" }) }
+            return .Unit
+        }
+        _ => {}
+    }
+    let n = x.number()?
+    .Num(match f {
+        .Approximately => {
+            n.exact = false
+            n
+        }
+        .Base => {
+            let b = n.to_u64(deadline)?
+            if b > 255 { fail .Msg("unable to convert number to a valid base") }
+            return .Base(Base.plain(b)?)
+        }
+        .Sample => {
+            if n.value.parts.len() != 1 { fail .Msg("random numbers are not available") }
+            n
+        }
+        .Mean => {
+            n.value = n.value.mean(deadline)?
+            n
+        }
+        .Fibonacci => n.plain_with(Complex.of(Real.of(BigRat.of(fibonacci(n.to_u64(deadline)?, deadline)?))), n.exact)
+        .Sin | .Cos | .Tan => n.trig(f, scope, mut ctx, deadline)?
+        .Abs | .Floor | .Ceil | .Round | .Real | .Imag | .Conjugate => n.map_real(f, deadline)?
+        .Ln | .Log2 | .Log10 => n.map_exact(f, true, deadline)?
+        _ => n.map_exact(f, false, deadline)?
+    })
+}
+
+priv fn member(move v: Value, name: str) -> Value fails { Err } {
+    match move v {
+        .Object(fields) => {
+            for field in fields { if field.0 == name { return field.1.clone() } }
+            fail .Msg("could not find key in object")
+        }
+        .Date(d) => match name {
+            "month" => .Month(d.month)
+            "day_of_week" => .Weekday(d.weekday())
+            _ => fail .Msg("could not find key $name")
+        }
+        _ => fail .Msg("expected an object")
+    }
+}
+
+priv fn eval_as(a: Expr, b: Expr, scope: Option<Box<Scope>>, mut spans: Vec<Span>, mut ctx: Context, deadline: u64) -> Value fails { Err } {
+    if b is .Ident(target) {
+        match target {
+            "bool" | "boolean" => {
+                let n = eval(a, scope, mut spans, mut ctx, deadline)?.number()?
+                return .Bool(!n.is_zero(deadline)?)
+            }
+            "date" => {
+                let v = eval(a, scope, mut spans, mut ctx, deadline)?
+                if v is .Str(s) { return .Date(Date.parse(s)?) }
+                fail .Msg("expected a string")
+            }
+            "string" | "text" => {
+                let v = eval(a, scope, mut spans, mut ctx, deadline)?
+                return .Str(v.text(true, mut ctx, deadline)?)
+            }
+            "codepoint" => {
+                let v = eval(a, scope, mut spans, mut ctx, deadline)?
+                let .Str(s) = v else { fail .Msg("expected a string") }
+                if s.is_empty() { fail .Msg("string cannot be empty") }
+                let ch = char_at(s, 0)
+                if s.len() > ch.len { fail .Msg("string cannot be longer than one codepoint") }
+                return .Num(Number { value: Dist.int(ch.c.to_u64()), base: HEX })
+            }
+            "char" | "character" => {
+                let n = eval(a, scope, mut spans, mut ctx, deadline)?.number()?.to_u64(deadline)?
+                if n > 0x10ffff || (n >= 0xd800 && n < 0xe000) {
+                    fail .Msg("invalid codepoint: U+${std.text.fmt_hex_u64(n, 4)}")
+                }
+                return .Str(std.text.from_scalar(n.to_u32()))
+            }
+            "roman" | "roman_numeral" => {
+                let n = eval(a, scope, mut spans, mut ctx, deadline)?.number()?.to_u64(deadline)?
+                if n == 0 { fail .Msg("zero cannot be represented as a roman numeral") }
+                if n > 1_000_000_000 { fail out_of_range("$n", "[1, 1000000000]") }
+                return .Str(roman(n))
+            }
+            "words" => {
+                let c = eval(a, scope, mut spans, mut ctx, deadline)?.number()?.unitless(deadline)?
+                if !c.is_real() { fail .Msg("cannot convert complex number to integer") }
+                return .Str(c.re.to_biguint(deadline)?.words(deadline)?)
+            }
+            _ => {}
+        }
+    }
+    let target = eval(b, scope, mut spans, mut ctx, deadline)?
+    match target {
+        .Dp => fail .Msg("you need to specify what number of decimal places to use, e.g. '10 dp'")
+        .Sf => fail .Msg("you need to specify what number of significant figures to use, e.g. '10 sf'")
+        .Num(_) | .Style(_) | .Base(_) => {}
+        _ => fail .Msg("cannot convert value to ${target.type_name()}")
+    }
+    let n = eval(a, scope, mut spans, mut ctx, deadline)?.number()?
+    match move target {
+        .Num(unit) => .Num(n.convert_to(move unit, deadline)?)
+        .Style(s) => {
+            n.style = s
+            .Num(move n)
+        }
+        .Base(b) => {
+            n.base = b
+            .Num(move n)
+        }
+        _ => .Num(move n)
+    }
+}
+
+priv const ROMAN: [(str, u64); 13] = [
+    ("M", 1000), ("CM", 900), ("D", 500), ("CD", 400), ("C", 100), ("XC", 90), ("L", 50), ("XL", 40), ("X", 10),
+    ("IX", 9), ("V", 5), ("IV", 4), ("I", 1),
+]
+
+/// Numerals from 4000 on have an overline (times 1000).
+priv fn roman(n: u64) -> str {
+    let out: str = ""
+    let left = n
+    for i in 0u64..12 {
+        let (digits, value) = ROMAN[i]
+        while left >= value * 1000 {
+            left -= value * 1000
+            let b: [u8] = digits
+            for c in b {
+                out.push_byte(c)
+                out.push_scalar(0x305)
+            }
+        }
+    }
+    for (digits, value) in ROMAN {
+        while left >= value {
+            left -= value
+            out.push(digits)
+        }
+    }
+    out
+}
+
+// ---- names ----
+
+/// Look up a name whose evaluation can't print anything.
+priv fn resolve(name: str, scope: Option<Box<Scope>>, mut ctx: Context, deadline: u64) -> Value fails { Err } {
+    let spans: Vec<Span> = []
+    resolve_into(name, scope, mut spans, mut ctx, deadline)?
+}
+
+priv fn resolve_into(name: str, scope: Option<Box<Scope>>, mut spans: Vec<Span>, mut ctx: Context, deadline: u64) -> Value fails { Err } {
+    if scope is .Some(first) {
+        if move (argument(first.view(), name, mut spans, mut ctx, deadline)?) is .Some(v) { return v }
+    }
+    if ctx.vars.get_view_str(name) is .Some(v) { return v.to_owned() }
+    if move (builtin(name, scope, mut spans, mut ctx, deadline)?) is .Some(v) { return v }
+    if move (query_unit(name, mut ctx, deadline)?) is .Some(v) { return v }
+    // `PI`, `SIN`
+    let b: [u8] = name
+    let shouted = true
+    for c in b { shouted = shouted && (is_digit(c) || (c >= 'A' && c <= 'Z')) }
+    if shouted {
+        match move (try builtin(std.text.ascii_lower_str(name), scope, mut spans, mut ctx, deadline)) {
+            .Ok(found) => if move found is .Some(v) { return v }
+            .Err(_) => {}
+        }
+    }
+    fail .UnknownIdent(name.clone())
+}
+
+/// The value of a lambda parameter, innermost first.
+priv fn argument(s: Scope, name: str, mut spans: Vec<Span>, mut ctx: Context, deadline: u64) -> Option<Value> fails { Err } {
+    if s.name == name { return .Some(eval(s.expr, s.scope, mut spans, mut ctx, deadline)?) }
+    if s.inner is .Some(next) { return argument(next.view(), name, mut spans, mut ctx, deadline)? }
+    .None
+}
+
+priv fn builtin(name: str, scope: Option<Box<Scope>>, mut spans: Vec<Span>, mut ctx: Context, deadline: u64) -> Option<Value> fails { Err } {
+    if func_named(name) is .Some(f) { return .Some(.Func(f)) }
+    // Constants and functions written in the language itself.
+    let source: str = match name {
+        "e" => "approx. 2718281828459045235/1000000000000000000"
+        "phi" => "(1 + sqrt(5))/2"
+        "sqrt" => "x: x^(1/2)"
+        "cbrt" => "x: x^(1/3)"
+        "square" => "x: x^2"
+        "cubic" => "x: x^3"
+        "exp" => "x: e^x"
+        "cis" => "theta => cos theta + i * sin theta"
+        _ => ""
+    }
+    if !source.is_empty() { return .Some(eval_text(source, scope, mut spans, mut ctx, deadline)?) }
+    let v: Value = match name {
+        "pi" | "π" => .Num(Number.complex(Complex.pi()))
+        "tau" | "τ" => .Num(Number.complex(Complex.pi()).mul(Number.int(2), deadline)?)
+        "i" => .Num(Number.complex(Complex.i()))
+        "true" => .Bool(true)
+        "false" => .Bool(false)
+        "unitless" => .Num(Number.int(1))
+        "auto" => .Style(.Auto)
+        "exact" => .Style(.Exact)
+        "frac" | "fraction" => .Style(.ImproperFraction)
+        "mixed_frac" | "mixed_fraction" => .Style(.MixedFraction)
+        "float" => .Style(.ExactFloat)
+        "dp" => .Dp
+        "sf" => .Sf
+        "dec" | "decimal" => .Base(Base.plain(10)?)
+        "hex" | "hexadecimal" => .Base(Base.plain(16)?)
+        "bin" | "binary" => .Base(Base.plain(2)?)
+        "ternary" => .Base(Base.plain(3)?)
+        "senary" | "seximal" => .Base(Base.plain(6)?)
+        "oct" | "octal" => .Base(Base.plain(8)?)
+        "version" => .Str("1.5.9")
+        "earth" => {
+            let fields: Vec<(str, Value)> = []
+            for (key, text) in EARTH { fields.push((key.clone(), eval_text(text, scope, mut spans, mut ctx, deadline)?)) }
+            .Object(fields)
+        }
+        "today" | "tomorrow" | "yesterday" => fail .Msg("unable to get the current date")
+        "trans" => .Str("🏳️‍⚧️")
+        _ => return .None
+    }
+    .Some(move v)
+}
+
+priv const EARTH: [(str, str); 6] = [
+    ("axial_tilt", "23.4392811 degrees"),
+    ("eccentricity", "0.0167086"),
+    ("escape_velocity", "11.186 km/s"),
+    ("gravity", "9.80665 m/s^2"),
+    ("mass", "5.97237e24 kg"),
+    ("volume", "1.08321e12 km^3"),
+]
+
+// ---- units ----
+
+priv struct UnitDef {
+    singular: str
+    plural: str
+    def: str
+}
+
+@derive(Copy, Eq)
+priv enum PrefixRule { None, LongAllowed, Long, ShortAllowed, Short }
+
+/// `'widget'` makes up a unit; everything else comes from the tables.
+priv fn query_unit(name: str, mut ctx: Context, deadline: u64) -> Option<Value> fails { Err } {
+    if name.len() >= 3 && name.starts_with("'") && name.ends_with("'") {
+        let inner = owned(name, 1, name.len() - 1)
+        return .Some(.Num(Number.base_unit(inner, inner)))
+    }
+    query_unit_static(name, mut ctx, deadline)?
+}
+
+priv fn query_unit_static(name: str, mut ctx: Context, deadline: u64) -> Option<Value> fails { Err } {
+    let exact = query_unit_case(name, true, mut ctx, deadline)?
+    if exact is .Some(_) { return exact }
+    query_unit_case(name, false, mut ctx, deadline)?
+}
+
+priv fn query_unit_case(name: str, case: bool, mut ctx: Context, deadline: u64) -> Option<Value> fails { Err } {
+    if name.is_empty() { return .None }
+    // `C` and `F` are temperatures here, not coulomb and farad.
+    if name == "C" || name == "F" {
+        let def = UnitDef { singular: name.clone(), plural: name.clone(), def: "=°$name" }
+        return .Some(.Num(define(def, mut ctx, deadline)?.value))
+    }
+    if move (find_unit(name, false, case)) is .Some(def) { return .Some(.Num(define(def, mut ctx, deadline)?.value)) }
+    let at = char_at(name, 0).len
+    while at < name.len() {
+        let prefix = owned(name, 0, at)
+        let rest = owned(name, at, name.len())
+        at += char_at(name, at).len
+        let .Some(p) = find_unit(prefix, true, case) else { continue }
+        let .Some(u) = find_unit(rest, false, case) else { continue }
+        let a = define(p, mut ctx, deadline)?
+        let b = define(u, mut ctx, deadline)?
+        if (a.rule is .Long && b.rule is .LongAllowed) || (a.rule is .Short && b.rule is .ShortAllowed) {
+            let product = a.value.mul(move b.value, deadline)?
+            return .Some(.Num(product.as_unit(p.singular, b.alias, u.singular, u.plural, deadline)?))
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn same_name(a: str, b: str, case: bool) -> bool { if case { a == b } else { std.text.eq_ignore_ascii_case(a, b) } }
+
+priv fn find_unit(name: str, short_prefixes: bool, case: bool) -> Option<UnitDef> {
+    if short_prefixes {
+        for (prefix, def) in SHORT_PREFIXES {
+            if same_name(prefix, name, case) { return .Some(UnitDef { singular: prefix.clone(), plural: prefix.clone(), def: def.clone() }) }
+        }
+    }
+    if name.len() == 3 {
+        let code = if case { name.clone() } else { std.text.ascii_upper_str(name) }
+        let lo: u64 = 0
+        let hi: u64 = CURRENCIES.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            match std.text.cmp(CURRENCIES[mid], code) {
+                .Equal => return .Some(UnitDef { singular: code.clone(), plural: code.clone(), def: "$$CURRENCY" })
+                .Less => lo = mid + 1
+                .Greater => hi = mid
+            }
+        }
+    }
+    let found: Option<UnitDef> = .None
+    let matches: u64 = 0
+    for (singular, plural_or_empty, def) in UNITS {
+        let plural: view str = if plural_or_empty.is_empty() { singular } else { plural_or_empty }
+        if singular == name || plural == name {
+            return .Some(UnitDef { singular: singular.clone(), plural: plural.to_owned(), def: def.clone() })
+        }
+        if !case && (same_name(singular, name, false) || same_name(plural, name, false)) {
+            matches += 1
+            found = .Some(UnitDef { singular: singular.clone(), plural: plural.to_owned(), def: def.clone() })
+        }
+    }
+    // Ignoring case must not be ambiguous.
+    if matches == 1 { found } else { .None }
+}
+
+priv struct Defined {
+    value: Number
+    rule: PrefixRule
+    alias: bool
+}
+
+priv const RULES: [(str, PrefixRule); 4] = [
+    ("l@", PrefixRule.LongAllowed), ("lp@", PrefixRule.Long), ("s@", PrefixRule.ShortAllowed), ("sp@", PrefixRule.Short),
+]
+
+/// Evaluate a unit's definition.
+priv fn define(u: UnitDef, mut ctx: Context, deadline: u64) -> Defined fails { Err } {
+    let spans: Vec<Span> = []
+    if u.def == "$$CURRENCY" {
+        let rate = 1.0f64
+        if u.singular != "USD" {
+            let .Some(r) = ctx.rates.get_cloned_str(u.singular) else {
+                fail .Msg("failed to retrieve ${u.singular} exchange rate: no exchange rate for ${u.singular}")
+            }
+            rate = r
+        }
+        let text: str = ""
+        text.push_f64_shortest_compact(rate)
+        let v = eval_text("(1/$text) BASE_CURRENCY", .None, mut spans, mut ctx, deadline)?.number()?
+        let value = v.as_unit("", false, u.singular, u.plural, deadline)?
+        return Defined { value: move value, rule: .LongAllowed, alias: false }
+    }
+    let def: view str = u.def
+    let rule: PrefixRule = .None
+    for (mark, r) in RULES {
+        if def.starts_with(mark) {
+            def = def[mark.len()..]
+            rule = r
+        }
+    }
+    if def == "!" { return Defined { value: Number.base_unit(u.singular, u.plural), rule, alias: false } }
+    let alias = rule is .Long
+    if def.starts_with("=") {
+        def = def[1..]
+        alias = true
+    }
+    let n = eval_text(def, .None, mut spans, mut ctx, deadline)?.number()?
+    // Aliases with a unit (`sqft`) are replaced outright; everything else becomes a unit itself.
+    if !alias || n.is_unitless(deadline)? { n = n.as_unit("", alias, u.singular, u.plural, deadline)? }
+    Defined { value: move n, rule, alias }
+}

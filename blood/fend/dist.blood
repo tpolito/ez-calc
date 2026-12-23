@@ -1,0 +1,113 @@
+namespace fend
+
+/// A probability distribution; an ordinary number is one with a single outcome.
+pub struct Dist {
+    /// Probabilities add up to 1.
+    parts: Vec<Outcome>
+}
+
+pub struct Outcome {
+    n: Complex
+    p: BigRat = BigRat { neg: false, num: BigUint.Small(1) }
+}
+
+pub fn Dist.of(move n: Complex) -> Dist { Dist { parts: [Outcome { n }] } }
+
+pub fn Dist.int(n: u64) -> Dist { Dist.of(Complex.int(n)) }
+
+/// The number, if it is one.
+pub fn Dist.one(d: Dist) -> view Complex from { d } fails { Err } {
+    if d.parts.len() != 1 { fail .Msg("probability distributions are not allowed (consider using `sample`)") }
+    d.parts[0].n
+}
+
+pub fn Dist.die(count: u64, faces: u64, deadline: u64) -> Dist fails { Err } {
+    let one = Dist { parts: [] }
+    for face in 1..=faces {
+        check(deadline)?
+        one.parts.push(Outcome { n: Complex.int(face), p: BigRat { num: .Small(1), den: .Small(faces) } })
+    }
+    let sum = one.clone()
+    for _ in 1..count {
+        check(deadline)?
+        sum = dist_op(sum, true, one, true, .Add, deadline)?.value
+    }
+    sum
+}
+
+pub fn Dist.equals_int(d: Dist, n: u64, deadline: u64) -> bool fails { Err } {
+    d.parts.len() == 1 && d.parts[0].n.equals_int(n, deadline)?
+}
+
+pub fn Dist.mean(d: Dist, deadline: u64) -> Dist fails { Err } {
+    if d.parts.len() == 0 { fail .Msg("there must be at least one part in a dist") }
+    if d.parts.len() == 1 { return d.clone() }
+    let sum = exactly(Complex.int(0))
+    for part in d.parts {
+        let term = cmul(exactly(part.n.clone()), exactly(Complex.of(Real.of(part.p.clone()))), deadline)?
+        sum = cadd(move term, move sum, deadline)?
+    }
+    Dist.of(move sum.value)
+}
+
+pub enum DistOp { Add, Mul, Div }
+
+pub fn dist_op(a: Dist, a_exact: bool, b: Dist, b_exact: bool, op: DistOp, deadline: u64) -> Exact<Dist> fails { Err } {
+    let exact = true
+    let parts = Vec.with_capacity<Outcome>(1)
+    for x in a.parts {
+        for y in b.parts {
+            let m = Exact { value: x.n.clone(), exact: a_exact }
+            let n = Exact { value: y.n.clone(), exact: b_exact }
+            let r = match op {
+                .Add => cadd(move m, move n, deadline)?
+                .Mul => cmul(m, n, deadline)?
+                .Div => cdiv(m, n, deadline)?
+            }
+            exact = exact && r.exact
+            if a.parts.len() == 1 && b.parts.len() == 1 {
+                parts.push(Outcome { n: move r.value })
+                break
+            }
+            let p = x.p.mul(y.p, deadline)?
+            let at: u64 = 0
+            while at < parts.len() && !(parts[at].n.cmp(r.value, deadline)? is .Some(.Equal)) { at += 1 }
+            if at < parts.len() {
+                parts[at].p = parts[at].p.add(p, deadline)?
+            } else {
+                parts.push(Outcome { n: move r.value, p: move p })
+            }
+        }
+    }
+    Exact { value: Dist { parts }, exact }
+}
+
+pub fn Dist.neg(move d: Dist) -> Dist {
+    for part in mut d.parts {
+        part.n.re.r.neg = !part.n.re.r.neg
+        part.n.im.r.neg = !part.n.im.r.neg
+    }
+    d
+}
+
+priv fn outcome_cmp(a: Outcome, b: Outcome) -> Ordering {
+    let order = a.n.cmp(b.n, NEVER) ?? .None
+    order ?? .Equal
+}
+
+pub fn Dist.format(d: Dist, exact: bool, style: Style, base: Base, parens: Parens, deadline: u64) -> Exact<str> fails { Err } {
+    if d.parts.len() == 1 { return d.parts[0].n.format(exact, style, base, parens, deadline)? }
+    let order = [i for i in 0..d.parts.len()]
+    order.sort_by { i, j => outcome_cmp(d.parts[i], d.parts[j]) }
+    let out: str = "{ "
+    for k in 0..order.len() {
+        if k > 0 { out.push(", ") }
+        let part = d.parts[order[k]]
+        out.push(part.n.format(exact, style, base, parens, deadline)?.value)
+        out.push(": ")
+        out.push_f64_ties_even(part.p.to_f64(deadline)? * 100.0, 2)
+        out.push("%")
+    }
+    out.push(" }")
+    Exact { value: move out, exact: true }
+}

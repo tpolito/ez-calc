@@ -1,0 +1,6 @@
+/// `pad`: the editor behind the app without any UI: text and caret, undo, search, soft wrapping
+/// and the optional Vim mode.
+Package {
+    name: "pad"
+    caps: []
+}

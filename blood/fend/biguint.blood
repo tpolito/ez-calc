@@ -1,0 +1,844 @@
+namespace fend
+
+/// Unsigned integer of any size. Always canonical: `Large` has at least two limbs
+/// (little-endian) and a non-zero top limb, so everyday numbers never allocate.
+pub enum BigUint {
+    Small(u64)
+    Large(Vec<u64>)
+}
+
+/// Both operands need this many limbs before Karatsuba pays off (as in fend).
+priv const KARATSUBA_MIN: u64 = 64
+
+/// More bits than this could never finish within any deadline.
+priv const MAX_SHIFT: u64 = 1 << 33
+
+// ---- limb kernels ----
+
+/// `(hi * 2^64 + lo) / d` for a normalised `d` (top bit set) and `hi < d`.
+@overflow(wrap)
+priv fn div_2by1(hi: u64, lo: u64, d: u64) -> (u64, u64) {
+    let mask: u64 = 0xffff_ffff
+    let d1 = d >> 32
+    let d0 = d & mask
+    let l1 = lo >> 32
+    let l0 = lo & mask
+    let q1 = hi / d1
+    let r1 = hi - q1 * d1
+    while q1 > mask || q1 * d0 > ((r1 << 32) | l1) {
+        q1 -= 1
+        r1 += d1
+        if r1 > mask { break }
+    }
+    let mid = (hi << 32) + l1 - q1 * d
+    let q0 = mid / d1
+    let r0 = mid - q0 * d1
+    while q0 > mask || q0 * d0 > ((r0 << 32) | l0) {
+        q0 -= 1
+        r0 += d1
+        if r0 > mask { break }
+    }
+    ((q1 << 32) + q0, (mid << 32) + l0 - q0 * d)
+}
+
+/// Reciprocal of a normalised divisor for [[div_recip]].
+@overflow(wrap)
+priv fn recip(d: u64) -> u64 {
+    let (q, _) = div_2by1(~d, std.u64.MAX, d)
+    q
+}
+
+/// Like [[div_2by1]] with a precomputed reciprocal (Möller & Granlund), no hardware division.
+@inline(always)
+@overflow(wrap)
+priv fn div_recip(hi: u64, lo: u64, d: u64, v: u64) -> (u64, u64) {
+    let p = std.u64.mul_wide(v, hi)
+    let (q0, c) = std.u64.carrying_add(p.lo, lo, false)
+    let (q1, _) = std.u64.carrying_add(p.hi, hi, c)
+    q1 += 1
+    let r = lo - q1 * d
+    if r > q0 {
+        q1 -= 1
+        r += d
+    }
+    if r >= d {
+        q1 += 1
+        r -= d
+    }
+    (q1, r)
+}
+
+priv fn canon(move v: Vec<u64>) -> BigUint {
+    let n = v.len()
+    while n > 0 && v[n - 1] == 0 { n -= 1 }
+    if n == 0 { return .Small(0) }
+    if n == 1 { return .Small(v[0]) }
+    v.truncate(n)
+    .Large(v)
+}
+
+/// `a + b` with `a` at least as long as `b`.
+@overflow(wrap)
+priv fn add_limbs(a: [u64], b: [u64]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(a.len() + 1)
+    let carry = false
+    for i in 0..b.len() {
+        let (s, c) = std.u64.carrying_add(a[i], b[i], carry)
+        out.push(s)
+        carry = c
+    }
+    for i in b.len()..a.len() {
+        let (s, c) = std.u64.carrying_add(a[i], 0, carry)
+        out.push(s)
+        carry = c
+    }
+    if carry { out.push(1) }
+    out
+}
+
+/// `a -= b`, given `a >= b`.
+@overflow(wrap)
+priv fn sub_limbs_in_place(mut a: Vec<u64>, b: [u64]) {
+    let v = a.view_of_mut()
+    let n = b.len()
+    assert n <= v.len()
+    let borrow = false
+    let i: u64 = 0
+    while i < n {
+        let (d, c) = std.u64.borrowing_sub(v[i], b[i], borrow)
+        v[i] = d
+        borrow = c
+        i += 1
+    }
+    while borrow && i < v.len() {
+        let (d, c) = std.u64.borrowing_sub(v[i], 0, true)
+        v[i] = d
+        borrow = c
+        i += 1
+    }
+}
+
+/// `out[at..] += a`; `out` is long enough for the carry.
+@overflow(wrap)
+priv fn add_limbs_at(mut out: Vec<u64>, a: [u64], at: u64) {
+    let carry = false
+    for i in 0..a.len() {
+        let (s, c) = std.u64.carrying_add(out[at + i], a[i], carry)
+        out[at + i] = s
+        carry = c
+    }
+    let i = at + a.len()
+    while carry && i < out.len() {
+        let (s, c) = std.u64.carrying_add(out[i], 0, true)
+        out[i] = s
+        carry = c
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn mul_limb(a: [u64], m: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(a.len() + 1)
+    let carry: u64 = 0
+    for x in a {
+        let p = std.u64.mul_wide(x, m)
+        let (lo, c) = std.u64.carrying_add(p.lo, carry, false)
+        out.push(lo)
+        carry = p.hi + (if c { 1 } else { 0 })
+    }
+    if carry != 0 { out.push(carry) }
+    out
+}
+
+/// `dst[0..a.len()] += a * m`, returning the carry limb.
+@overflow(wrap)
+priv fn mul_add_row(mut dst: [u64], a: [u64], m: u64) -> u64 {
+    let n = a.len()
+    assert dst.len() >= n
+    let carry: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let p = std.u64.mul_wide(a[i], m)
+        let (s0, c0) = std.u64.carrying_add(dst[i], p.lo, false)
+        let (s1, c1) = std.u64.carrying_add(s0, carry, false)
+        dst[i] = s1
+        carry = p.hi + (if c0 { 1 } else { 0 }) + (if c1 { 1 } else { 0 })
+        i += 1
+    }
+    carry
+}
+
+priv fn mul_school(a: [u64], b: [u64]) -> Vec<u64> {
+    let n = a.len()
+    let out = Vec.filled<u64>(n + b.len(), 0)
+    if n == 0 { return out }
+    for i in 0..b.len() {
+        if b[i] == 0 { continue }
+        let carry = mul_add_row(mut out.slice_mut(i, i + n), a, b[i])
+        out[i + n] = carry
+    }
+    out
+}
+
+priv fn mul_karatsuba(a: [u64], b: [u64], deadline: u64) -> Vec<u64> fails { Err } {
+    check(deadline)?
+    if a.len() < KARATSUBA_MIN || b.len() < KARATSUBA_MIN { return mul_school(a, b) }
+    let m = std.num.max(a.len(), b.len()) / 2
+    if a.len() <= m || b.len() <= m { return mul_school(a, b) }
+    let out = Vec.filled<u64>(a.len() + b.len() + 1, 0)
+    let z0 = mul_karatsuba(a[..m], b[..m], deadline)?
+    let z2 = mul_karatsuba(a[m..], b[m..], deadline)?
+    let sum_a = add_any(a[..m], a[m..])
+    let sum_b = add_any(b[..m], b[m..])
+    let z1 = mul_karatsuba(sum_a, sum_b, deadline)?
+    sub_limbs_in_place(mut z1, trimmed(z0))
+    sub_limbs_in_place(mut z1, trimmed(z2))
+    add_limbs_at(mut out, trimmed(z0), 0)
+    add_limbs_at(mut out, trimmed(z1), m)
+    add_limbs_at(mut out, trimmed(z2), 2 * m)
+    out
+}
+
+priv fn add_any(a: [u64], b: [u64]) -> Vec<u64> {
+    if a.len() >= b.len() { add_limbs(a, b) } else { add_limbs(b, a) }
+}
+
+priv fn trimmed(v: Vec<u64>) -> [u64] {
+    let n = v.len()
+    while n > 0 && v[n - 1] == 0 { n -= 1 }
+    v.view_of()[..n]
+}
+
+/// Shift left by `bits < 64` into a new vector with one extra top limb.
+@overflow(wrap)
+priv fn shl_bits(a: [u64], bits: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(a.len() + 1)
+    if bits == 0 {
+        for x in a { out.push(x) }
+        out.push(0)
+        return out
+    }
+    let carry: u64 = 0
+    for x in a {
+        out.push((x << bits) | carry)
+        carry = x >> (64 - bits)
+    }
+    out.push(carry)
+    out
+}
+
+/// Shift right in place by any amount.
+@overflow(wrap)
+priv fn shr_in_place(mut v: Vec<u64>, n: u64) {
+    let limbs = n / 64
+    let bits = n % 64
+    let len = v.len()
+    if limbs >= len {
+        v.clear()
+        return
+    }
+    let kept = len - limbs
+    for i in 0..kept {
+        let lo = v[i + limbs]
+        let hi: u64 = if i + limbs + 1 < len { v[i + limbs + 1] } else { 0 }
+        v[i] = if bits == 0 { lo } else { (lo >> bits) | (hi << (64 - bits)) }
+    }
+    while kept > 0 && v[kept - 1] == 0 { kept -= 1 }
+    v.truncate(kept)
+}
+
+/// Quotient in place, remainder returned.
+@overflow(wrap)
+priv fn div_limb_in_place(mut v: Vec<u64>, d: u64) -> u64 {
+    let sh = d.leading_zeros()
+    let dn = d << sh
+    let inv = recip(dn)
+    let i = v.len()
+    if i == 0 { return 0 }
+    let rem: u64 = if sh == 0 { 0 } else { v[i - 1] >> (64 - sh) }
+    while i > 0 {
+        i -= 1
+        let low: u64 = if i > 0 && sh != 0 { v[i - 1] >> (64 - sh) } else { 0 }
+        let (q, r) = div_recip(rem, (v[i] << sh) | low, dn, inv)
+        v[i] = q
+        rem = r
+    }
+    rem >> sh
+}
+
+/// Knuth's Algorithm D for a divisor of two or more limbs.
+@overflow(wrap)
+priv fn div_knuth(a: [u64], b: [u64], deadline: u64) -> (BigUint, BigUint) fails { Err } {
+    let n = b.len()
+    let sh = b[n - 1].leading_zeros()
+    let d = shl_bits(b, sh)
+    let u = shl_bits(a, sh)
+    let top = d[n - 1]
+    let second = d[n - 2]
+    let inv = recip(top)
+    let steps = u.len() - n
+    let q = Vec.filled<u64>(steps, 0)
+    let j = steps
+    while j > 0 {
+        j -= 1
+        check(deadline)?
+        let hi = u[j + n]
+        let mid = u[j + n - 1]
+        let low = u[j + n - 2]
+        let qhat = std.u64.MAX
+        let rhat: u64 = 0
+        let small = true
+        if hi >= top {
+            let (r, c) = std.u64.carrying_add(mid, top, false)
+            rhat = r
+            small = !c
+        } else {
+            let (qh, r) = div_recip(hi, mid, top, inv)
+            qhat = qh
+            rhat = r
+        }
+        while small {
+            let p = std.u64.mul_wide(qhat, second)
+            if p.hi < rhat || (p.hi == rhat && p.lo <= low) { break }
+            qhat -= 1
+            let (r, c) = std.u64.carrying_add(rhat, top, false)
+            rhat = r
+            small = !c
+        }
+        // u[j..=j+n] -= qhat * d
+        let borrow: u64 = 0
+        for i in 0..n {
+            let p = std.u64.mul_wide(d[i], qhat)
+            let (lo, c0) = std.u64.carrying_add(p.lo, borrow, false)
+            let (s, c1) = std.u64.borrowing_sub(u[j + i], lo, false)
+            u[j + i] = s
+            borrow = p.hi + (if c0 { 1 } else { 0 }) + (if c1 { 1 } else { 0 })
+        }
+        let (s, under) = std.u64.borrowing_sub(u[j + n], borrow, false)
+        u[j + n] = s
+        if under {
+            qhat -= 1
+            let carry = false
+            for i in 0..n {
+                let (t, c) = std.u64.carrying_add(u[j + i], d[i], carry)
+                u[j + i] = t
+                carry = c
+            }
+            u[j + n] = u[j + n] + (if carry { 1 } else { 0 })
+        }
+        q[j] = qhat
+    }
+    shr_in_place(mut u, sh)
+    (canon(q), canon(u))
+}
+
+@overflow(wrap)
+priv fn gcd_small(x: u64, y: u64) -> u64 {
+    if x == 0 { return y }
+    if y == 0 { return x }
+    let shift = (x | y).trailing_zeros()
+    let a = x >> x.trailing_zeros()
+    let b = y >> y.trailing_zeros()
+    while a != b {
+        if a < b {
+            let t = a
+            a = b
+            b = t
+        }
+        a -= b
+        a = a >> a.trailing_zeros()
+    }
+    a << shift
+}
+
+// ---- BigUint ----
+
+pub fn BigUint.is_zero(x: BigUint) -> bool { x is .Small(n) && n == 0 }
+
+pub fn BigUint.is_one(x: BigUint) -> bool { x is .Small(n) && n == 1 }
+
+pub fn BigUint.is_even(x: BigUint) -> bool {
+    match x {
+        .Small(n) => n % 2 == 0
+        .Large(v) => v[0] % 2 == 0
+    }
+}
+
+pub fn BigUint.bits(x: BigUint) -> u64 {
+    match x {
+        .Small(n) => 64 - n.leading_zeros()
+        .Large(v) => v.len() * 64 - v[v.len() - 1].leading_zeros()
+    }
+}
+
+impl std.Ord for BigUint {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        match a {
+            .Small(x) => match b {
+                .Small(y) => x.cmp(y)
+                .Large(_) => .Less
+            }
+            .Large(v) => match b {
+                .Small(_) => .Greater
+                .Large(w) => {
+                    if v.len() != w.len() { return v.len().cmp(w.len()) }
+                    let i = v.len()
+                    while i > 0 {
+                        i -= 1
+                        if v[i] != w[i] { return v[i].cmp(w[i]) }
+                    }
+                    .Equal
+                }
+            }
+        }
+    }
+    fn unordered(_a: Self) -> bool { false }
+}
+
+impl std.Eq for BigUint {
+    fn eq(a: Self, b: Self) -> bool { std.Ord.cmp(a, b) is .Equal }
+}
+
+pub fn BigUint.add(a: BigUint, b: BigUint) -> BigUint {
+    match a {
+        .Small(x) => match b {
+            .Small(y) => {
+                let (s, c) = std.u64.carrying_add(x, y, false)
+                if c { .Large([s, 1]) } else { .Small(s) }
+            }
+            .Large(w) => .Large(add_limbs(w, [x]))
+        }
+        .Large(v) => match b {
+            .Small(y) => .Large(add_limbs(v, [y]))
+            .Large(w) => .Large(add_any(v, w))
+        }
+    }
+}
+
+/// `a - b`; the caller has checked `a >= b`.
+pub fn BigUint.sub(a: BigUint, b: BigUint) -> BigUint {
+    match a {
+        .Small(x) => match b {
+            .Small(y) => .Small(x - y)
+            .Large(_) => .Small(0)
+        }
+        .Large(v) => {
+            let out = v.clone()
+            match b {
+                .Small(y) => sub_limbs_in_place(mut out, [y])
+                .Large(w) => sub_limbs_in_place(mut out, w)
+            }
+            canon(out)
+        }
+    }
+}
+
+pub fn BigUint.mul(a: BigUint, b: BigUint, deadline: u64) -> BigUint fails { Err } {
+    match a {
+        .Small(x) => match b {
+            .Small(y) => {
+                let p = std.u64.mul_wide(x, y)
+                if p.hi == 0 { .Small(p.lo) } else { .Large([p.lo, p.hi]) }
+            }
+            .Large(w) => if x == 0 { .Small(0) } else { .Large(mul_limb(w, x)) }
+        }
+        .Large(v) => match b {
+            .Small(y) => if y == 0 { .Small(0) } else { .Large(mul_limb(v, y)) }
+            .Large(w) => canon(mul_karatsuba(v, w, deadline)?)
+        }
+    }
+}
+
+pub fn BigUint.divmod(a: BigUint, b: BigUint, deadline: u64) -> (BigUint, BigUint) fails { Err } {
+    match b {
+        .Small(d) => {
+            if d == 0 { fail .Msg("division by zero") }
+            match a {
+                .Small(n) => (.Small(n / d), .Small(n % d))
+                .Large(v) => {
+                    let q = v.clone()
+                    let r = div_limb_in_place(mut q, d)
+                    (canon(q), .Small(r))
+                }
+            }
+        }
+        .Large(w) => match a {
+            .Small(n) => (.Small(0), .Small(n))
+            .Large(v) => if a < b { (.Small(0), a.clone()) } else { div_knuth(v, w, deadline)? }
+        }
+    }
+}
+
+pub fn BigUint.div(a: BigUint, b: BigUint, deadline: u64) -> BigUint fails { Err } {
+    let (q, _) = a.divmod(b, deadline)?
+    q
+}
+
+priv fn BigUint.trailing_zeros(x: BigUint) -> u64 {
+    match x {
+        .Small(n) => n.trailing_zeros()
+        .Large(v) => {
+            let i: u64 = 0
+            while v[i] == 0 { i += 1 }
+            i * 64 + v[i].trailing_zeros()
+        }
+    }
+}
+
+pub fn BigUint.shr(x: BigUint, n: u64) -> BigUint {
+    match x {
+        .Small(v) => .Small(if n >= 64 { 0 } else { v >> n })
+        .Large(v) => {
+            let out = v.clone()
+            shr_in_place(mut out, n)
+            canon(out)
+        }
+    }
+}
+
+pub fn BigUint.shl(x: BigUint, n: u64) -> BigUint fails { Err } {
+    if n > MAX_SHIFT { fail .Interrupted }
+    if x is .Small(v) && n <= v.leading_zeros() && n < 64 { return .Small(v << n) }
+    if x.is_zero() { return .Small(0) }
+    let out = Vec.filled<u64>(n / 64, 0)
+    let high = match x {
+        .Small(v) => shl_bits([v], n % 64)
+        .Large(v) => shl_bits(v, n % 64)
+    }
+    out.append_copy(high)
+    canon(out)
+}
+
+/// Binary GCD (Stein), in place while the numbers are large.
+pub fn BigUint.gcd(a: BigUint, b: BigUint, deadline: u64) -> BigUint fails { Err } {
+    if a is .Small(x) && b is .Small(y) { return .Small(gcd_small(x, y)) }
+    if a.is_zero() { return b.clone() }
+    if b.is_zero() { return a.clone() }
+    let za = a.trailing_zeros()
+    let zb = b.trailing_zeros()
+    let shift = std.num.min(za, zb)
+    let u = a.shr(za)
+    let v = b.shr(zb)
+    loop {
+        if u is .Small(x) && v is .Small(y) {
+            u = .Small(gcd_small(x, y))
+            break
+        }
+        if u is .Small(_) { std.mem.swap(mut u, mut v) }
+        check(deadline)?
+        if v is .Small(y) {
+            // One pass brings the large one down to a limb.
+            let (_, r) = u.divmod(v, deadline)?
+            u = .Small(gcd_small(r.to_u64()?, y))
+            break
+        }
+        match std.Ord.cmp(u, v) {
+            .Equal => break
+            .Greater => {}
+            .Less => std.mem.swap(mut u, mut v)
+        }
+        u = reduce_step(move u, v)
+        continue
+    }
+    u.shl(shift)?
+}
+
+/// `(u - v)` without its factors of two, for odd `u > v`; `u` is large.
+priv fn reduce_step(move u: BigUint, v: BigUint) -> BigUint {
+    match move u {
+        .Large(w) => {
+            let len = match v {
+                .Small(y) => sub_shift(mut w.view_of_mut(), [y])
+                .Large(z) => sub_shift(mut w.view_of_mut(), z)
+            }
+            w.truncate(len)
+            canon(w)
+        }
+        .Small(x) => .Small(x)
+    }
+}
+
+/// `a = (a - b) >> k`, with `k` the trailing zeros of the difference, in one pass; `a > b`.
+/// Returns the limbs still in use (maybe with zeros on top).
+@overflow(wrap)
+priv fn sub_shift(mut a: [u64], b: [u64]) -> u64 {
+    let an = a.len()
+    let bn = b.len()
+    assert bn <= an
+    // Equal low limbs cancel to zeros.
+    let skip: u64 = 0
+    while skip < bn && a[skip] == b[skip] { skip += 1 }
+    if skip == bn {
+        // Only when `a` is longer: what is left has no borrow.
+        while a[skip] == 0 { skip += 1 }
+        let sh = a[skip].trailing_zeros()
+        return shift_down(mut a, skip, sh)
+    }
+    let (prev, borrow) = std.u64.borrowing_sub(a[skip], b[skip], false)
+    let sh = prev.trailing_zeros()
+    let up = 63 - sh
+    let i = skip + 1
+    let out: u64 = 0
+    while i < bn {
+        let (d, c) = std.u64.borrowing_sub(a[i], b[i], borrow)
+        a[out] = (prev >> sh) | ((d << 1) << up)
+        prev = d
+        borrow = c
+        out += 1
+        i += 1
+    }
+    while i < an {
+        let (d, c) = std.u64.borrowing_sub(a[i], 0, borrow)
+        a[out] = (prev >> sh) | ((d << 1) << up)
+        prev = d
+        borrow = c
+        out += 1
+        i += 1
+    }
+    a[out] = prev >> sh
+    out + 1
+}
+
+/// Move limbs down by `skip` and `sh` bits.
+@overflow(wrap)
+priv fn shift_down(mut a: [u64], skip: u64, sh: u64) -> u64 {
+    let kept = a.len() - skip
+    for i in 0..kept {
+        let hi: u64 = if i + 1 < kept { a[i + skip + 1] } else { 0 }
+        a[i] = (a[i + skip] >> sh) | ((hi << 1) << (63 - sh))
+    }
+    kept
+}
+
+pub fn BigUint.pow(a: BigUint, exp: BigUint, deadline: u64) -> BigUint fails { Err } {
+    let e: u64 = match exp {
+        .Small(n) => n
+        .Large(_) => {
+            if a.is_zero() { return .Small(0) }
+            fail .Msg("exponent too large")
+        }
+    }
+    if e == 0 {
+        if a.is_zero() { fail .Msg("zero to the power of zero is undefined") }
+        return .Small(1)
+    }
+    let result: BigUint = .Small(1)
+    let base = a.clone()
+    loop {
+        check(deadline)?
+        if e % 2 == 1 { result = result.mul(base, deadline)? }
+        e = e >> 1
+        if e == 0 { break }
+        base = base.mul(base, deadline)?
+    }
+    result
+}
+
+/// The exact `n`-th root if there is one, otherwise the next lower integer.
+pub fn BigUint.root_n(a: BigUint, n: BigUint, deadline: u64) -> Exact<BigUint> fails { Err } {
+    if a.is_zero() { return Exact { value: .Small(0), exact: true } }
+    if n.is_zero() { fail .Msg("division by zero") }
+    if n.is_one() || a.is_one() { return Exact { value: a.clone(), exact: true } }
+    let .Small(k) = n else { return Exact { value: .Small(1), exact: false } }
+    let bits = a.bits()
+    if bits < k { return Exact { value: .Small(1), exact: false } }
+    let one: BigUint = .Small(1)
+    let x = one.shl((bits + k - 1) / k)?
+    let k1: BigUint = .Small(k - 1)
+    loop {
+        check(deadline)?
+        // Newton: ((n-1)x + a / x^(n-1)) / n
+        let quotient = a.div(x.pow(k1, deadline)?, deadline)?
+        let next = x.mul(k1, deadline)?.add(quotient).div(n, deadline)?
+        if next >= x { break }
+        x = move next
+        continue
+    }
+    let exact = x.pow(n, deadline)? == a
+    Exact { value: move x, exact }
+}
+
+pub fn BigUint.factorial(n: BigUint, deadline: u64) -> BigUint fails { Err } {
+    let out: BigUint = .Small(1)
+    // A large `n` would never finish: let it run into the deadline.
+    let k: u64 = if n is .Small(x) { x } else { std.u64.MAX }
+    while k > 1 {
+        check(deadline)?
+        out = out.mul(.Small(k), deadline)?
+        k -= 1
+    }
+    out
+}
+
+pub fn fibonacci(n: u64, deadline: u64) -> BigUint fails { Err } {
+    let a: BigUint = .Small(0)
+    let b: BigUint = .Small(1)
+    for _ in 0..n {
+        check(deadline)?
+        let next = a.add(b)
+        a = move b
+        b = move next
+    }
+    a
+}
+
+pub fn BigUint.to_u64(x: BigUint) -> u64 fails { Err } {
+    match x {
+        .Small(n) => n
+        .Large(_) => fail out_of_range(x.digits(10, NEVER)?, "[0, 18446744073709551615]")
+    }
+}
+
+pub fn BigUint.to_f64(x: BigUint) -> f64 {
+    match x {
+        .Small(n) => n.to_f64()
+        .Large(v) => {
+            let out = 0.0f64
+            let i = v.len()
+            while i > 0 {
+                i -= 1
+                out = out * 18446744073709551616.0 + v[i].to_f64()
+            }
+            out
+        }
+    }
+}
+
+/// Base-2 logarithm of a non-zero number.
+pub fn BigUint.log2(x: BigUint) -> f64 fails { Err } {
+    let bits = x.bits()
+    let one: BigUint = .Small(1)
+    let frac = x.shl(1)?
+    let div = one.shl(bits)?
+    if bits + 1 > 1023 {
+        frac = frac.shr(bits + 1 - 1023)
+        div = div.shr(bits + 1 - 1023)
+    }
+    (bits - 1).to_f64() + std.f64.log2(frac.to_f64() / div.to_f64())
+}
+
+pub enum BitOp { And, Or, Xor }
+
+priv fn BigUint.limb(x: BigUint, i: u64) -> u64 {
+    match x {
+        .Small(n) => if i == 0 { n } else { 0 }
+        .Large(v) => if i < v.len() { v[i] } else { 0 }
+    }
+}
+
+priv fn BigUint.limb_count(x: BigUint) -> u64 { if x is .Large(v) { v.len() } else { 1 } }
+
+pub fn BigUint.bitwise(a: BigUint, b: BigUint, op: BitOp) -> BigUint {
+    let out: Vec<u64> = []
+    for i in 0..std.num.max(a.limb_count(), b.limb_count()) {
+        let x = a.limb(i)
+        let y = b.limb(i)
+        out.push(match op {
+            .And => x & y
+            .Or => x | y
+            .Xor => x ^ y
+        })
+    }
+    canon(out)
+}
+
+priv const DIGITS: [u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz"
+
+/// Digits in `base` (2 to 36), no prefix.
+pub fn BigUint.digits(x: BigUint, base: u64, deadline: u64) -> str fails { Err } {
+    let out: str = ""
+    match x {
+        .Small(n) => {
+            if base == 10 {
+                out.push_u64(n)
+                return out
+            }
+            let rev: Vec<u8> = []
+            let rest = n
+            while rest > 0 || rev.len() == 0 {
+                rev.push(DIGITS[rest % base])
+                rest = rest / base
+            }
+            rev.reverse()
+            for c in rev { out.push_byte(c) }
+        }
+        .Large(v) => {
+            // The largest power of the base that fits a limb, and its digit count.
+            let chunk = base
+            let rounds: u64 = 1
+            while chunk <= std.u64.MAX / base {
+                chunk = chunk * base
+                rounds += 1
+            }
+            let rest = v.clone()
+            let rev = Vec.with_capacity<u8>(v.len() * 20)
+            while rest.len() > 0 {
+                check(deadline)?
+                let r = div_limb_in_place(mut rest, chunk)
+                if rest[rest.len() - 1] == 0 { rest.truncate(rest.len() - 1) }
+                for _ in 0..rounds {
+                    rev.push(DIGITS[r % base])
+                    r = r / base
+                }
+            }
+            while rev[rev.len() - 1] == '0' { rev.truncate(rev.len() - 1) }
+            rev.reverse()
+            out = rev.to_str_ascii() ?? ""
+        }
+    }
+    out
+}
+
+priv const SMALL_WORDS: [str; 20] = [
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+    "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
+]
+priv const TENS_WORDS: [str; 10] = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
+priv const SCALE_WORDS: [str; 22] = [
+    "", "thousand", "million", "billion", "trillion", "quadrillion", "quintillion", "sextillion", "septillion",
+    "octillion", "nonillion", "decillion", "undecillion", "duodecillion", "tredecillion", "quattuordecillion",
+    "quindecillion", "sexdecillion", "septendecillion", "octodecillion", "novemdecillion", "vigintillion",
+]
+
+priv fn push_below_1000(mut out: str, n: u64) {
+    if n >= 100 {
+        out.push(SMALL_WORDS[n / 100])
+        out.push(" hundred")
+        if n % 100 != 0 { out.push(" and ") }
+    }
+    let rest = n % 100
+    if rest >= 20 {
+        out.push(TENS_WORDS[rest / 10])
+        if rest % 10 != 0 {
+            out.push("-")
+            out.push(SMALL_WORDS[rest % 10])
+        }
+    } else if rest > 0 {
+        out.push(SMALL_WORDS[rest])
+    }
+}
+
+pub fn BigUint.words(x: BigUint, deadline: u64) -> str fails { Err } {
+    if x.is_zero() { return "zero" }
+    let parts: Vec<u64> = []
+    let rest = x.clone()
+    while !rest.is_zero() {
+        let (q, r) = rest.divmod(.Small(1000), deadline)?
+        parts.push(r.to_u64()?)
+        rest = move q
+    }
+    let out: str = ""
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        if parts[i] == 0 { continue }
+        if out.len() > 0 { out.push(" ") }
+        push_below_1000(mut out, parts[i])
+        if i > 0 {
+            if i >= 22 { fail out_of_range(x.digits(10, deadline)?, "[0, 10^66 - 1]") }
+            out.push(" ")
+            out.push(SCALE_WORDS[i])
+        }
+    }
+    out
+}

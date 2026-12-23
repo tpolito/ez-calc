@@ -1,0 +1,298 @@
+namespace engine
+
+priv fn test_sheet() -> Sheet {
+    let s = Sheet.new()
+    s.set_rate("EUR", 0.5)
+    s
+}
+
+priv fn results(outputs: Vec<LineOutput>) -> Vec<str> { [o.result.clone() ?? "" for o in outputs] }
+
+priv fn run(doc: str) -> Vec<str> {
+    let s = test_sheet()
+    results(s.evaluate(doc))
+}
+
+priv fn one(expr: str) -> str { run(expr)[0].clone() }
+
+test "arithmetic and units" {
+    assert one("123 + 456") == "579"
+    assert one("65 kg in pounds") == "143.3005 pounds"
+    assert one("100 km/h to mph") == "62.1371 mph"
+    assert one("1/3") == "0.3333"
+    assert one("2 x 3") == "6"
+    assert one("Museum tickets: 2 x $$18") == "$$36.00"
+    assert one("12 in to cm") == "30.48 cm"
+}
+
+test "percentages in sheets" {
+    assert one("50 + 10%") == "55"
+    assert one("20% of 85") == "17"
+    assert one("85 * 20%") == "17"
+    assert one("20% off 50") == "40"
+}
+
+test "prose and labels" {
+    assert one("Rent: 1200") == "1,200"
+    assert one("1200 for rent") == "1,200"
+    assert one("$$10 for lunch + 15% tip") == "$$11.50"
+    assert one("just some notes") == ""
+}
+
+test "currency in sheets" {
+    assert one("$$10 + $$5") == "$$15.00"
+    assert one("$$10 to EUR") == "€5.00"
+    assert one("2 * $$18") == "$$36.00"
+    assert one("$$25k / 12") == "$$2,083.33"
+    assert one("-$$5 + $$20") == "$$15.00"
+}
+
+test "variables and references" {
+    assert run("rate = 150\nhours = 8\nrate * hours\nprev / 2") == ["150", "8", "1,200", "600"]
+    assert run("# Budget\nRent: 1200\nFood: 400\ntotal\n\n10\nsum") == ["", "1,200", "400", "1,600", "", "10", "10"]
+    assert run("5\n10\nline1 + line2")[2] == "15"
+}
+
+test "line kinds" {
+    let s = test_sheet()
+    let kinds = [o.kind for o in s.evaluate("# h\n// c\n\nhello\n1+1\n1 +* 2")]
+    let want: Vec<LineKind> = [.Header, .Comment, .Blank, .Text, .Value, .Error]
+    assert kinds == want
+}
+
+test "incremental matches full" {
+    let s = test_sheet()
+    let _ = s.evaluate("a = 1\nb = a + 1\nb * 10")
+    let inc = s.evaluate("a = 5\nb = a + 1\nb * 10")
+    let fresh = test_sheet()
+    assert inc == fresh.evaluate("a = 5\nb = a + 1\nb * 10")
+    assert inc[2].result == .Some("60")
+}
+
+/// Lines exercising every kind of cross-line state: variables (with reassignment), prev/sum/line
+/// references, blocks, word dropping, errors and `=`/`;` inside expressions.
+priv const POOL: [str; 31] = [
+    "a = 2", "a = a + 1", "b = a * 10", "a * b", "b - 1", "c = $$25k / 12", "c to EUR", "Rent: $$1,200",
+    "$$10 for lunch + 15% tip", "50 + 10%", "20% off 50", "3 kg to lb", "sum", "total * 2", "prev / 2", "ans + 1",
+    "line1 + line 2", "line5 * 2", "_l2 + 1", "", "# Header", "// comment", "1 + 1 // trailing", "just some notes",
+    "1 +* 2", "x = y + 1", "d = e = 4", "e + 1", "1; 2", "a == 3", "unknownword",
+]
+
+/// Deterministic LCG, the same as the Rust tests'.
+priv fn rnd(mut state: u64, n: u64) -> u64 {
+    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (state >> 33) % n
+}
+
+test "incremental matches full on random edits" {
+    let endings: [str; 6] = ["1", " + 1", " ", "x", "%", "0"]
+    let typed: [str; 3] = ["2", " * 3", "$$"]
+    for seed in 0u64..6 {
+        let state = seed
+        let s = test_sheet()
+        let doc: Vec<str> = []
+        for _ in 0..20 + rnd(mut state, 30) { doc.push(POOL[rnd(mut state, 31)].clone()) }
+        for _ in 0u64..60 {
+            let i = rnd(mut state, doc.len())
+            match rnd(mut state, 6) {
+                0 => doc[i] = POOL[rnd(mut state, 31)].clone()
+                1 => doc.insert(i, POOL[rnd(mut state, 31)].clone())?
+                2 => if doc.len() > 1 { let _ = doc.remove(i)? }
+                3 => doc[i].push(endings[rnd(mut state, 6)])
+                4 => {
+                    let last = doc.len() - 1
+                    doc[last].push(typed[rnd(mut state, 3)])
+                }
+                _ => doc.push(POOL[rnd(mut state, 31)].clone())
+            }
+            let text = std.text.join(doc, "\n")
+            let inc = s.evaluate(text)
+            let fresh = test_sheet()
+            assert inc == fresh.evaluate(text)
+            // Evaluating unchanged text again is a no-op.
+            assert s.evaluate(text) == inc
+        }
+    }
+}
+
+test "incremental across checkpoints" {
+    let lines: Vec<str> = ["v = 1"]
+    for i in 0u64..100 {
+        lines.push(if i % 7 == 0 { "v = v + 1" } else { "v * $i" })
+        if i % 25 == 0 { lines.push("") }
+    }
+    lines.push("sum")
+    let s = test_sheet()
+    let _ = s.evaluate(std.text.join(lines, "\n"))
+    let edits: [u64; 7] = [90, 3, 50, 50, 17, 101, 0]
+    for at in edits {
+        lines[at] = "v = $at"
+        let text = std.text.join(lines, "\n")
+        let fresh = test_sheet()
+        assert s.evaluate(text) == fresh.evaluate(text)
+    }
+    lines.push("v + 1")
+    let longer = std.text.join(lines, "\n")
+    let fresh = test_sheet()
+    assert s.evaluate(longer) == fresh.evaluate(longer)
+    lines.truncate(40)
+    let shorter = std.text.join(lines, "\n")
+    let fresh2 = test_sheet()
+    assert s.evaluate(shorter) == fresh2.evaluate(shorter)
+}
+
+test "timed out lines leave no state" {
+    let s = test_sheet()
+    s.line_timeout = 0
+    for o in s.evaluate("a = 5\na + 1\n2 kg to lb") { assert o.result is .None }
+    s.line_timeout = 5_000_000_000
+    s.invalidate()
+    assert s.evaluate("a = 5\na + 1")[1].result == .Some("6")
+    s.invalidate()
+    let fresh = test_sheet()
+    assert s.evaluate("a + 1") == fresh.evaluate("a + 1")
+}
+
+test "number formatting" {
+    let o = FormatOptions {}
+    assert format_number("143.3004704202", o) == "143.3005"
+    assert format_number("0.99999", o) == "1"
+    assert format_number("9.99999", o) == "10"
+    assert format_number("12345678.5", o) == "12,345,678.5"
+    assert format_number("1234", o) == "1,234"
+    assert format_number("123", o) == "123"
+    assert format_number("0xff", o) == "0xff"
+    assert format_number("-0.00001", o) == "0"
+}
+
+priv fn rw(s: str) -> str { rewrite(s, .Some("_l2"), ["_l1", "_l2"]) }
+
+test "rewriting" {
+    assert rw("50 + 10%") == "(50) * (1 + 10/100)"
+    assert rw("$$50 - 10% + 5%") == "(((50 USD)) * (1 - 10/100)) * (1 + 5/100)"
+    assert rw("20% off $$50") == "((50 USD)) * (1 - 20/100)"
+    assert rw("2 * $$18") == "2 * (18 USD)"
+    assert rw("€1,200.50") == "(1200.50 EUR)"
+    assert rw("$$25k") == "(25 * 1000 USD)"
+    assert rw("85 * 20%") == "85 * (20/100)"
+    assert rw("20% of 85") == "20% of 85"
+    assert rw("15%") == "15%"
+    assert rw("sum") == "(_l1 + _l2)"
+    assert rw("prev * 2") == "_l2 * 2"
+    assert rw("12 in") == "12 inch"
+    assert rw("12 in to cm") == "12 inch to cm"
+    assert rw("1 m in ft") == "1 m in ft"
+}
+
+test "dropping words" {
+    assert drop_word("$$10 for lunch + 15%", "for") == .Some("$$10 lunch + 15%")
+    assert drop_word("form for x", "for") == .Some("form x")
+    assert drop_word("for_x for", "for") == .Some("for_x")
+    assert drop_word("before", "for") is .None
+}
+
+// ---- reference ----
+
+test "every reference example matches the engine" {
+    let count: u64 = 0
+    let wrong: Vec<str> = []
+    for section in reference() {
+        for item in section.items {
+            if item is .Example { expr, result, .. } {
+                let want = result.split("\n")
+                let s = Sheet.new()
+                let got = results(s.evaluate(expr))
+                assert got.len() == want.len()
+                for i in 0..got.len() {
+                    count += 1
+                    if got[i] != want[i] { wrong.push("$expr: ${got[i]} instead of ${want[i]}") }
+                }
+            }
+        }
+    }
+    assert std.text.join(wrong, "\n") == ""
+    assert count > 40
+}
+
+test "every listed unit is known" {
+    for section in reference() {
+        for item in section.items {
+            if item is .Units { units, .. } {
+                for unit in units.split(", ") {
+                    let s = Sheet.new()
+                    assert s.evaluate("1 $unit")[0].kind == .Value
+                }
+            }
+        }
+    }
+}
+
+/// When live exchange rates land this fails: update the reference's Currency section too.
+test "the currency note is still accurate" {
+    let exprs: [str; 5] = ["€10", "£10", "¥1000", "10 EUR", "$$100 to EUR"]
+    for expr in exprs {
+        let s = Sheet.new()
+        assert s.evaluate(expr)[0].result is .None
+    }
+}
+
+// ---- highlighting ----
+
+priv fn show(line: str, tokens: Vec<Token>) -> str {
+    let parts = ["${line[t.from..t.to]}:${std.text.show(t.kind)}" for t in tokens]
+    std.text.join(parts, " | ").replace("TokenKind.", "")
+}
+
+priv fn hl(line: str, vars: Vec<str>) -> str { show(line, highlight_line(line, { w => vars.contains(w) })) }
+
+priv fn plain(line: str) -> str {
+    let none: Vec<str> = []
+    hl(line, none)
+}
+
+test "numbers and currency tokens" {
+    assert plain("1,234.5 + 0xff") == "1,234.5:Number | +:Operator | 0xff:Number"
+    assert plain("25k * 2e3 / .5") == "25k:Number | *:Operator | 2e3:Number | /:Operator | .5:Number"
+    assert plain("$$25k + €1,200.50") == "$$:Currency | 25k:Number | +:Operator | €:Currency | 1,200.50:Number"
+    assert plain("$$2m") == "$$:Currency | 2m:Number"
+    assert plain("100 EUR in USD") == "100:Number | EUR:Currency | in:Keyword | USD:Currency"
+}
+
+test "unit, variable and keyword tokens" {
+    assert plain("100 km/h to mph") == "100:Number | km:Unit | /:Operator | h:Unit | to:Keyword | mph:Unit"
+    assert plain("12 in to cm") == "12:Number | in:Unit | to:Keyword | cm:Unit"
+    assert plain("sqrt(16)") == "sqrt:Unit | (:Operator | 16:Number | ):Operator"
+    assert plain("2 x 3") == "2:Number | x:Operator | 3:Number"
+    assert plain("b = 120,000 milliseconds in min")
+        == "b:Variable | =:Operator | 120,000:Number | milliseconds:Unit | in:Keyword | min:Unit"
+    assert hl("b in hours", ["b"]) == "b:Variable | in:Keyword | hours:Unit"
+    assert plain("b in hours") == ""
+    assert plain("line 2 + line3 * prev") == "line 2:Keyword | +:Operator | line3:Keyword | *:Operator | prev:Keyword"
+    assert plain("20% of total") == "20:Number | %:Operator | of:Keyword | total:Keyword"
+}
+
+test "label, comment, header and prose tokens" {
+    assert plain("Rent: 1200 // monthly") == "Rent::Label | 1200:Number | // monthly:Comment"
+    assert plain("  # Budget ") == "# Budget:Header"
+    assert plain("// just a note") == "// just a note:Comment"
+    assert plain("Tax: x = 5") == "Tax::Label | x:Variable | =:Operator | 5:Number"
+    assert plain("just some notes") == ""
+    assert plain("Note: buy milk // later") == "// later:Comment"
+    assert plain("café €5 × 3 ÷ 2 // ünï")
+        == "€:Currency | 5:Number | ×:Operator | 3:Number | ÷:Operator | 2:Number | // ünï:Comment"
+}
+
+test "highlighting uses the evaluation" {
+    let doc: str = "b in hours\nb = 120,000 milliseconds in min\nb in hours\n$$10 for lunch + 15% tip\nhello (world)"
+    let s = Sheet.new()
+    let _ = s.evaluate(doc)
+    let lines = doc.split("\n")
+    assert s.highlight_line(0, lines[0]).is_empty()
+    assert show(lines[2], s.highlight_line(2, lines[2])) == "b:Variable | in:Keyword | hours:Unit"
+    // Words dropped as prose stay plain.
+    assert show(lines[3], s.highlight_line(3, lines[3])) == "$$:Currency | 10:Number | +:Operator | 15:Number | %:Operator"
+    assert s.highlight_line(4, lines[4]).is_empty()
+    let fresh = Sheet.new()
+    let _ = fresh.evaluate("x = 2")
+    assert show("x * 3", fresh.highlight_line(1, "x * 3")) == "x:Variable | *:Operator | 3:Number"
+}

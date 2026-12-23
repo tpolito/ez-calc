@@ -1,0 +1,556 @@
+namespace fend
+
+/// A named unit such as `kilogram`, `mile` or `%`, expressed in base units.
+pub struct NamedUnit {
+    prefix: str = ""
+    singular: str
+    plural: str
+    /// A unitless name like `million`, replaced by its value when simplifying.
+    alias: bool = false
+    base: Vec<BaseExp>
+    scale: Complex
+}
+
+/// One base unit and its exponent. Units have at most a handful, so a list beats a map.
+pub struct BaseExp {
+    name: str
+    exp: Complex
+}
+
+pub struct UnitExp {
+    unit: NamedUnit
+    exp: Complex
+}
+
+/// A number with its unit, exactness and the way to print it.
+pub struct Number {
+    value: Dist
+    unit: Vec<UnitExp> = []
+    exact: bool = true
+    base: Base = DECIMAL
+    style: Style = Style.Auto
+    simplifiable: bool = true
+}
+
+pub fn Number.int(n: u64) -> Number { Number { value: Dist.int(n) } }
+
+pub fn Number.complex(move c: Complex) -> Number { Number { value: Dist.of(move c) } }
+
+pub fn Number.base_unit(name: str, plural: str) -> Number {
+    let base: Vec<BaseExp> = [BaseExp { name: name.clone(), exp: Complex.int(1) }]
+    let unit = NamedUnit { singular: name.clone(), plural: plural.clone(), base, scale: Complex.int(1) }
+    Number { value: Dist.int(1), unit: [UnitExp { unit, exp: Complex.int(1) }] }
+}
+
+/// Turn `value` (say, `1000 m`) into a unit of its own (`kilo` + `meter`).
+pub fn Number.as_unit(n: Number, prefix: str, alias: bool, singular: str, plural: str, deadline: u64) -> Number fails { Err } {
+    let b = base_and_scale(n.unit, deadline)?
+    let scale = cmul(b.scale, exactly(n.value.one()?.to_owned()), deadline)?
+    let exact = n.exact && scale.exact
+    let unit = NamedUnit {
+        prefix: prefix.clone()
+        singular: singular.clone()
+        plural: plural.clone()
+        alias
+        base: move b.base
+        scale: move scale.value
+    }
+    Number { value: Dist.int(1), unit: [UnitExp { unit, exp: Complex.int(1) }], exact }
+}
+
+priv fn NamedUnit.is_plain_alias(u: NamedUnit) -> bool { u.alias && u.base.is_empty() }
+
+priv fn NamedUnit.is_percent(u: NamedUnit) -> bool {
+    u.prefix.is_empty() && (u.singular == "%" || u.singular == "percent")
+}
+
+/// Whether a space goes between the number and the unit: `5 kg`, but `5%` and `5°`.
+priv fn NamedUnit.spaced(u: NamedUnit) -> bool {
+    let s: view str = u.singular
+    if s == "°" { return false }
+    if (s.starts_with("'") || s.starts_with("\"")) && s.len() > 1 { return true }
+    if s.is_empty() { return true }
+    let c = std.text.decode_char(s, 0).c
+    c == 0xb0 || std.text.is_alphabetic(c)
+}
+
+priv fn NamedUnit.same(a: NamedUnit, b: NamedUnit, deadline: u64) -> bool fails { Err } {
+    a.prefix == b.prefix && a.singular == b.singular && a.plural == b.plural && a.alias == b.alias
+        && a.scale.cmp(b.scale, deadline)? is .Some(.Equal) && same_base(a.base, b.base, deadline)?
+}
+
+priv fn find_base(base: Vec<BaseExp>, name: str) -> Option<u64> {
+    for i in 0..base.len() { if base[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn same_base(a: Vec<BaseExp>, b: Vec<BaseExp>, deadline: u64) -> bool fails { Err } {
+    if a.len() != b.len() { return false }
+    for x in a {
+        let .Some(i) = find_base(b, x.name) else { return false }
+        if !(x.exp.cmp(b[i].exp, deadline)? is .Some(.Equal)) { return false }
+    }
+    true
+}
+
+priv struct BaseScale {
+    base: Vec<BaseExp>
+    scale: Exact<Complex>
+}
+
+/// The product of `units` in base units; cancelled ones don't appear.
+priv fn base_and_scale(units: Vec<UnitExp>, deadline: u64) -> BaseScale fails { Err } {
+    let base: Vec<BaseExp> = []
+    let scale = exactly(Complex.int(1))
+    let exact = true
+    for u in units {
+        check(deadline)?
+        let exp = exactly(u.exp.clone())
+        for b in u.unit.base {
+            check(deadline)?
+            let p = cmul(exp, exactly(b.exp.clone()), deadline)?
+            if find_base(base, b.name) is .Some(i) {
+                let sum = cadd(exactly(base[i].exp.clone()), move p, deadline)?
+                exact = exact && sum.exact
+                if sum.value.equals_int(0, deadline)? {
+                    let _ = try base.swap_remove(i)
+                } else {
+                    base[i].exp = move sum.value
+                }
+            } else {
+                exact = exact && p.exact
+                if !p.value.equals_int(0, deadline)? { base.push(BaseExp { name: b.name.clone(), exp: move p.value }) }
+            }
+        }
+        let factor = u.unit.scale.pow(u.exp, deadline)?
+        exact = exact && factor.exact
+        scale = cmul(exactly(move scale.value), factor, deadline)?
+    }
+    scale.exact = exact
+    BaseScale { base, scale }
+}
+
+priv struct Reduced {
+    base: Vec<BaseExp>
+    scale: Exact<Complex>
+    offset: Exact<Complex>
+}
+
+priv fn ratio(num: u64, den: u64) -> Exact<Complex> {
+    exactly(Complex.of(Real.of(BigRat { num: .Small(num), den: .Small(den) })))
+}
+
+/// Replace celsius and fahrenheit by kelvin, with an offset when they stand alone.
+priv fn reduce_temperature(move base: Vec<BaseExp>, deadline: u64) -> Reduced fails { Err } {
+    if base.len() == 1 && base[0].exp.equals_int(1, deadline)? {
+        let kelvin: Vec<BaseExp> = [BaseExp { name: "kelvin", exp: Complex.int(1) }]
+        if base[0].name == "celsius" {
+            return Reduced { base: kelvin, scale: exactly(Complex.int(1)), offset: ratio(27315, 100) }
+        }
+        if base[0].name == "fahrenheit" { return Reduced { base: kelvin, scale: ratio(5, 9), offset: ratio(45967, 180) } }
+    }
+    let scale = exactly(Complex.int(1))
+    for b in mut base {
+        if b.name == "celsius" {
+            b.name = "kelvin"
+        } else if b.name == "fahrenheit" {
+            b.name = "kelvin"
+            scale = cmul(scale, ratio(5, 9).value.pow(b.exp, deadline)?, deadline)?
+        }
+    }
+    Reduced { base, scale, offset: exactly(Complex.int(0)) }
+}
+
+priv struct ScaleFactor {
+    from: Exact<Complex>
+    offset: Exact<Complex>
+    into: Exact<Complex>
+}
+
+/// How to convert between two units, or why that's impossible.
+priv fn scale_factor(from: Vec<UnitExp>, into: Vec<UnitExp>, deadline: u64) -> ScaleFactor fails { Err } {
+    let a = base_and_scale(from, deadline)?
+    let b = base_and_scale(into, deadline)?
+    let ra = reduce_temperature(move a.base, deadline)?
+    let rb = reduce_temperature(move b.base, deadline)?
+    if same_base(ra.base, rb.base, deadline)? {
+        return ScaleFactor {
+            from: cmul(a.scale, ra.scale, deadline)?
+            offset: cadd(move ra.offset, cneg(move rb.offset), deadline)?
+            into: cmul(b.scale, rb.scale, deadline)?
+        }
+    }
+    let from_text = unit_text(from, "unitless", false, DECIMAL, .Auto, false, deadline)?
+    let into_text = unit_text(into, "unitless", false, DECIMAL, .Auto, false, deadline)?
+    let from_base = base_text(move ra.base, deadline)?
+    let into_base = base_text(move rb.base, deadline)?
+    fail .Msg("cannot convert from $from_text to $into_text: units '$from_base' and '$into_base' are incompatible")
+}
+
+priv fn base_text(move base: Vec<BaseExp>, deadline: u64) -> str fails { Err } {
+    base.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    let units: Vec<UnitExp> = []
+    for b in base {
+        let unit = NamedUnit { singular: b.name.clone(), plural: b.name.clone(), base: [], scale: Complex.int(1) }
+        units.push(UnitExp { unit, exp: b.exp.clone() })
+    }
+    unit_text(units, "unitless", false, DECIMAL, .Auto, false, deadline)?
+}
+
+/// Only the last unit with a positive exponent is plural, and a single negative one is written `/ x`.
+priv fn unit_text(units: Vec<UnitExp>, unitless: str, is_one: bool, base: Base, style: Style, spaced: bool, deadline: u64) -> str fails { Err } {
+    if units.is_empty() { return unitless.clone() }
+    let order: Vec<u64> = []
+    let negative: Vec<u64> = []
+    for i in 0..units.len() {
+        let e = units[i].exp
+        if e.is_real() && e.re.r.is_neg() { negative.push(i) } else { order.push(i) }
+    }
+    let positives = order.len()
+    let invert = positives > 0 && negative.len() == 1
+    order.append_copy(negative)
+    let shown: Style = if style is .Auto { .Exact } else { style }
+    let out: str = ""
+    for k in 0..order.len() {
+        let u = units[order[k]]
+        if k > 0 || (spaced && u.unit.spaced()) { out.push(" ") }
+        let inverted = invert && k >= positives
+        if inverted { out.push("/ ") }
+        out.push(u.unit.prefix)
+        out.push(if !is_one && k + 1 == positives { u.unit.plural } else { u.unit.singular })
+        let exp = if inverted { Complex.neg(u.exp.clone()) } else { u.exp.clone() }
+        if !exp.equals_int(1, deadline)? {
+            out.push("^")
+            out.push(exp.format(true, shown, base, .IfComplexOrFraction, deadline)?.value)
+        }
+    }
+    out
+}
+
+// ---- arithmetic ----
+
+pub fn Number.is_zero(n: Number, deadline: u64) -> bool fails { Err } { n.value.equals_int(0, deadline)? }
+
+pub fn Number.is_unitless(n: Number, deadline: u64) -> bool fails { Err } {
+    n.unit.is_empty() || base_and_scale(n.unit, deadline)?.base.is_empty()
+}
+
+pub fn Number.is_unitless_one(n: Number, deadline: u64) -> bool fails { Err } {
+    n.exact && n.value.equals_int(1, deadline)? && n.is_unitless(deadline)?
+}
+
+pub fn Number.neg(move n: Number) -> Number {
+    n.value = Dist.neg(move n.value)
+    n
+}
+
+/// Same unit and format as `n`, another value.
+priv fn Number.with(move n: Number, move value: Dist, exact: bool) -> Number {
+    n.value = move value
+    n.exact = exact
+    n
+}
+
+/// A unitless result printed like `n`.
+pub fn Number.plain_with(n: Number, move c: Complex, exact: bool) -> Number {
+    Number { value: Dist.of(move c), exact, base: n.base, style: n.style, simplifiable: n.simplifiable }
+}
+
+pub fn Number.add(move a: Number, b: Number, deadline: u64) -> Number fails { Err } {
+    if b.is_zero(deadline)? { return a }
+    let f = scale_factor(b.unit, a.unit, deadline)?
+    let up = dist_op(b.value, b.exact, Dist.of(move f.from.value), f.from.exact, .Mul, deadline)?
+    let scaled = dist_op(up.value, up.exact, Dist.of(move f.into.value), f.into.exact, .Div, deadline)?
+    let sum = dist_op(a.value, a.exact, scaled.value, scaled.exact, .Add, deadline)?
+    let exact = a.exact && b.exact && sum.exact
+    a.with(move sum.value, exact)
+}
+
+pub fn Number.sub(move a: Number, move b: Number, deadline: u64) -> Number fails { Err } {
+    a.add(Number.neg(move b), deadline)?
+}
+
+pub fn Number.mul(move a: Number, move b: Number, deadline: u64) -> Number fails { Err } {
+    let r = dist_op(a.value, a.exact, b.value, b.exact, .Mul, deadline)?
+    let exact = a.exact && b.exact && r.exact
+    a.unit.append_move(move b.unit)
+    a.with(move r.value, exact)
+}
+
+pub fn Number.div(move a: Number, move b: Number, deadline: u64) -> Number fails { Err } {
+    let r = dist_op(a.value, a.exact, b.value, b.exact, .Div, deadline)?
+    let exact = a.exact && b.exact && r.exact
+    for u in move b.unit { a.unit.push(UnitExp { unit: move u.unit, exp: Complex.neg(move u.exp) }) }
+    a.with(move r.value, exact)
+}
+
+pub fn Number.pow(move a: Number, b: Number, deadline: u64) -> Number fails { Err } {
+    let exp = b.unitless(deadline)?
+    let exact = a.exact && b.exact
+    for u in mut a.unit {
+        let e = cmul(Exact { value: u.exp.clone(), exact: a.exact }, Exact { value: exp.clone(), exact: b.exact }, deadline)?
+        exact = exact && e.exact
+        u.exp = move e.value
+    }
+    let r = a.value.one()?.pow(exp, deadline)?
+    a.with(Dist.of(move r.value), exact && r.exact)
+}
+
+pub fn Number.convert_to(a: Number, move target: Number, deadline: u64) -> Number fails { Err } {
+    if !target.value.one()?.equals_int(1, deadline)? { fail .Msg("right-hand side of unit conversion has a numerical value") }
+    let f = scale_factor(a.unit, target.unit, deadline)?
+    let v = dist_op(a.value, a.exact, Dist.of(move f.from.value), f.from.exact, .Mul, deadline)?
+    v = dist_op(v.value, v.exact, Dist.of(move f.offset.value), f.offset.exact, .Add, deadline)?
+    v = dist_op(v.value, v.exact, Dist.of(move f.into.value), f.into.exact, .Div, deadline)?
+    let exact = a.exact && target.exact && v.exact
+    Number { value: move v.value, unit: move target.unit, exact, base: a.base, style: a.style, simplifiable: false }
+}
+
+/// The number itself, failing if it has a unit.
+pub fn Number.unitless(a: Number, deadline: u64) -> Complex fails { Err } {
+    let n = a.convert_to(Number.int(1), deadline)?
+    if !n.is_unitless(deadline)? { fail .Msg("expected a unitless number") }
+    n.value.one()?.to_owned()
+}
+
+pub fn Number.to_u64(a: Number, deadline: u64) -> u64 fails { Err } { a.unitless(deadline)?.to_u64(deadline)? }
+
+pub fn Number.op(move a: Number, op: Bop, move b: Number, mut ctx: Context, deadline: u64) -> Number fails { Err } {
+    match op {
+        .Plus => a.add(b, deadline)?
+        .ImplicitPlus => {
+            let rhs = implicit_unit(a, move b, mut ctx, deadline)?
+            a.add(rhs, deadline)?
+        }
+        .Minus => a.sub(move b, deadline)?
+        .Mul => a.mul(move b, deadline)?
+        .Div => a.div(move b, deadline)?
+        .Pow => a.pow(b, deadline)?
+        .Mod | .Bits(_) | .Combination | .Permutation => {
+            let exact = a.exact && b.exact
+            let xc = a.unitless(deadline)?
+            let yc = b.unitless(deadline)?
+            let xr = xc.real()?
+            let yr = yc.real()?
+            let x = xr.rational()?
+            let y = yr.rational()?
+            let r = match op {
+                .Mod => x.modulo(y, deadline)?
+                .Bits(o) => x.bitwise(y, o, deadline)?
+                .Combination => x.combination(y, deadline)?
+                _ => x.permutation(y, deadline)?
+            }
+            a.plain_with(Complex.of(Real.of(move r)), exact)
+        }
+    }
+}
+
+/// `5'6` and `5 foot 6`: a bare second number counts inches.
+priv fn implicit_unit(a: Number, move b: Number, mut ctx: Context, deadline: u64) -> Number fails { Err } {
+    if a.unit.len() == 1 && a.unit[0].exp.equals_int(1, deadline)? && a.unit[0].unit.prefix.is_empty() {
+        let name = a.unit[0].unit.singular
+        if (name == "'" || name == "foot") && b.is_unitless(deadline)? {
+            let inches = resolve(if name == "'" { "\"" } else { "inches" }, .None, mut ctx, deadline)?
+            return b.mul(inches.number()?, deadline)?
+        }
+    }
+    b
+}
+
+// ---- functions ----
+
+pub fn Number.factorial(n: Number, deadline: u64) -> Number fails { Err } {
+    let c = n.unitless(deadline)?
+    if !c.is_real() { fail .Msg("factorial is not supported for complex numbers") }
+    let r = c.re.approximate(deadline)?.factorial(deadline)?
+    n.plain_with(Complex.of(Real.of(move r)), n.exact)
+}
+
+/// Apply an exactness-tracking function to the value in base units.
+pub fn Number.map_exact(n: Number, f: Func, unitless: bool, deadline: u64) -> Number fails { Err } {
+    let x = n.convert_to(Number.int(1), deadline)?
+    if unitless && !x.is_unitless(deadline)? { fail .Msg("expected a unitless number") }
+    let c = x.value.one()?
+    let r = match f {
+        .Sin => c.sin(deadline)?
+        .Cos => c.cos(deadline)?
+        .Tan => c.tan(deadline)?
+        .Ln => c.ln(deadline)?
+        .Arg => c.arg(deadline)?
+        .Log2 => inexact_c(c.log(2, deadline)?)
+        .Log10 => inexact_c(c.log(10, deadline)?)
+        .Asin => inexact_c(c.float(.Asin, deadline)?)
+        .Acos => inexact_c(c.float(.Acos, deadline)?)
+        .Atan => inexact_c(c.float(.Atan, deadline)?)
+        .Sinh => inexact_c(c.float(.Sinh, deadline)?)
+        .Cosh => inexact_c(c.float(.Cosh, deadline)?)
+        .Tanh => inexact_c(c.float(.Tanh, deadline)?)
+        .Asinh => inexact_c(c.float(.Asinh, deadline)?)
+        .Acosh => inexact_c(c.float(.Acosh, deadline)?)
+        .Atanh => inexact_c(c.float(.Atanh, deadline)?)
+        _ => fail .Msg("expected a number")
+    }
+    let exact = x.exact && r.exact
+    x.with(Dist.of(move r.value), exact)
+}
+
+priv fn inexact_c(move value: Complex) -> Exact<Complex> { Exact { value, exact: false } }
+
+/// Sine, cosine and tangent take angles in any unit; unitless ones are radians.
+pub fn Number.trig(n: Number, f: Func, scope: Option<Box<Scope>>, mut ctx: Context, deadline: u64) -> Number fails { Err } {
+    let radians = resolve("radians", scope, mut ctx, deadline)?.number()?
+    match try { n.convert_to(move radians, deadline)? } {
+        .Ok(rad) => rad.map_exact(f, false, deadline)?.convert_to(Number.int(1), deadline)?
+        .Err(_) => n.map_exact(f, false, deadline)?
+    }
+}
+
+/// Same unit, new real value.
+pub fn Number.map_real(move n: Number, f: Func, deadline: u64) -> Number fails { Err } {
+    let c = n.value.one()?
+    let exact = n.exact
+    let out = match f {
+        .Abs => {
+            let a = c.abs(deadline)?
+            exact = exact && a.exact
+            Complex.of(move a.value)
+        }
+        .Floor => Complex.of(c.real()?.float(.Floor, deadline)?)
+        .Ceil => Complex.of(c.real()?.float(.Ceil, deadline)?)
+        .Round => Complex.of(c.real()?.float(.Round, deadline)?)
+        .Real => Complex.of(c.re.clone())
+        .Imag => Complex.of(c.im.clone())
+        .Conjugate => Complex { re: c.re.clone(), im: Real.neg(c.im.clone()) }
+        _ => fail .Msg("expected a number")
+    }
+    n.with(Dist.of(move out), exact)
+}
+
+/// `None` if the numbers can't be ordered (different kinds of units, complex numbers).
+pub fn Number.cmp(a: Number, b: Number, deadline: u64) -> Option<Ordering> fails { Err } {
+    match try { a.clone().sub(b.clone(), deadline)? } {
+        .Ok(d) => {
+            if d.is_zero(deadline)? { return .Some(.Equal) }
+            if d.value.parts.len() != 1 { return .None }
+            d.value.parts[0].n.cmp(Complex.int(0), deadline)?
+        }
+        .Err(e) => if e is .Interrupted { fail .Interrupted } else { .None }
+    }
+}
+
+// ---- simplification ----
+
+/// Combine compatible units, resolve percentages and pick a familiar unit for the result.
+pub fn Number.simplify(move n: Number, mut ctx: Context, deadline: u64) -> Number fails { Err } {
+    if !n.simplifiable || n.unit.is_empty() { return n }
+    let units: Vec<UnitExp> = []
+    let exact = n.exact
+    let value = move n.value
+    for comp in move n.unit {
+        if comp.unit.is_plain_alias() && !comp.unit.is_percent() {
+            let f = comp.unit.scale.pow(comp.exp, deadline)?
+            let r = dist_op(value, exact, Dist.of(move f.value), f.exact, .Mul, deadline)?
+            value = move r.value
+            exact = r.exact
+            continue
+        }
+        let merged = false
+        for i in 0..units.len() {
+            if comp.unit.base.is_empty() && !(comp.unit.is_percent() && units[i].unit.is_percent())
+                && !comp.unit.same(units[i].unit, deadline)? { continue }
+            let from: Vec<UnitExp> = [UnitExp { unit: comp.unit.clone(), exp: Complex.int(1) }]
+            let into: Vec<UnitExp> = [UnitExp { unit: units[i].unit.clone(), exp: Complex.int(1) }]
+            match try { scale_factor(from, into, deadline)? } {
+                .Err(e) => if e is .Interrupted { fail .Interrupted }
+                .Ok(f) => {
+                    // Units with an offset (temperatures) don't merge.
+                    if !f.offset.value.equals_int(0, deadline)? { break }
+                    let scale = cdiv(f.from, f.into, deadline)?
+                    let x = Exact { value: units[i].exp.clone(), exact }
+                    let sum = cadd(move x, Exact { value: comp.exp.clone(), exact }, deadline)?
+                    units[i].exp = move sum.value
+                    exact = exact && sum.exact && scale.exact
+                    let factor = scale.value.pow(comp.exp, deadline)?
+                    let v = cmul(Exact { value: value.one()?.to_owned(), exact }, factor, deadline)?
+                    value = Dist.of(move v.value)
+                    exact = exact && v.exact
+                    merged = true
+                    break
+                }
+            }
+        }
+        if !merged { units.push(move comp) }
+    }
+
+    let kept: Vec<UnitExp> = []
+    for u in move units { if !u.exp.equals_int(0, deadline)? { kept.push(move u) } }
+
+    // `5%` stays; `80 kg * 5%` and `5% * 5%` turn into plain factors.
+    if kept.find_index({ u => u.unit.is_percent() }) is .Some(at) {
+        let factor = exactly(Complex.int(1))
+        if kept.len() == 1 && kept[0].exp.is_real() && (kept[0].exp.re.to_u64(deadline) ?? 0) >= 1 {
+            let minus_one = Complex.neg(Complex.int(1))
+            let extra = cadd(exactly(kept[0].exp.clone()), exactly(move minus_one), deadline)?
+            factor = kept[0].unit.scale.pow(extra.value, deadline)?
+            kept[0].exp = Complex.int(1)
+        } else {
+            factor = kept[at].unit.scale.pow(kept[at].exp, deadline)?
+            let _ = try kept.remove(at)
+        }
+        let r = dist_op(value, exact, Dist.of(move factor.value), factor.exact, .Mul, deadline)?
+        value = move r.value
+        exact = r.exact
+    }
+
+    n.value = move value
+    n.unit = move kept
+    n.exact = exact
+    if n.unit.len() > 1 && n.unit.find_index({ u => u.unit.singular == "rad" || u.unit.singular == "radian" }) is .None {
+        if familiar_unit(n.unit, deadline)? is .Some(name) {
+            let .Some(target) = query_unit_static(name, mut ctx, deadline)? else { fail .UnknownIdent(name.clone()) }
+            return n.convert_to(target.number()?, deadline)?
+        }
+    }
+    n
+}
+
+priv const DEFAULT_UNITS: [(str, str); 8] = [
+    ("hertz", "second^-1"),
+    ("newton", "kilogram^1 meter^1 second^-2"),
+    ("pascal", "kilogram^1 meter^-1 second^-2"),
+    ("joule", "kilogram^1 meter^2 second^-2"),
+    ("watt", "kilogram^1 meter^2 second^-3"),
+    ("ohm", "ampere^-2 kilogram^1 meter^2 second^-3"),
+    ("volt", "ampere^-1 kilogram^1 meter^2 second^-3"),
+    ("liter", "meter^3"),
+]
+priv const BASE_NAMES: [str; 8] = ["second", "meter", "kilogram", "kelvin", "ampere", "mole", "candela", "neper"]
+
+priv fn familiar_unit(units: Vec<UnitExp>, deadline: u64) -> Option<str> fails { Err } {
+    let names: Vec<str> = []
+    for b in base_and_scale(units, deadline)?.base {
+        match try { b.exp.to_i64(deadline)? } {
+            .Ok(e) => names.push("${b.name}^$e")
+            .Err(_) => return .None
+        }
+    }
+    names.sort()
+    let key = std.text.join(names, " ")
+    for (name, base) in DEFAULT_UNITS { if base == key { return .Some(name.clone()) } }
+    for name in BASE_NAMES { if key == "$name^1" { return .Some(name.clone()) } }
+    .None
+}
+
+pub fn Number.spans(n: Number, mut spans: Vec<Span>, deadline: u64) fails { Err } {
+    let style: Style = if !n.exact && n.style is .Auto { .DecimalPlaces(10) } else { n.style }
+    let v = n.value.format(n.exact, style, n.base, if n.unit.is_empty() { .No } else { .IfComplex }, deadline)?
+    let unit = unit_text(n.unit, "", n.value.equals_int(1, deadline)?, n.base, n.style, true, deadline)?
+    if !v.exact { spans.push(Span { text: "approx. " }) }
+    if unit == "$$" || unit == "£" || unit == "¥" {
+        spans.push(Span { text: move unit })
+        spans.push(Span { text: move v.value, number: true })
+        return
+    }
+    spans.push(Span { text: move v.value, number: true })
+    spans.push(Span { text: move unit })
+}

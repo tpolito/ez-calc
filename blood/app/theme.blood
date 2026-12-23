@@ -1,0 +1,59 @@
+/// Colours of the pad, NumPad-like: variables magenta, numbers green-yellow, keywords orange,
+/// units blue; labels, comments and headers muted.
+namespace app
+
+@derive(Copy)
+pub struct Palette {
+    bg: ui.Color
+    surface: ui.Color
+    border: ui.Color
+    text: ui.Color
+    muted: ui.Color
+    selection: ui.Color
+    found: ui.Color
+    pill: ui.Color
+    caret: ui.Color
+    number: ui.Color
+    currency: ui.Color
+    keyword: ui.Color
+    variable: ui.Color
+    unit: ui.Color
+    /// Vim modes.
+    normal: ui.Color
+    insert: ui.Color
+    visual: ui.Color
+}
+
+priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+pub fn palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            bg: rgb(0x0a0a0a), surface: rgb(0x171717), border: rgb(0x2a2a2a), text: rgb(0xfafafa), muted: rgb(0x9a9a9a)
+            selection: ui.Color.from_rgb(0x3b82f6, 0.35), found: ui.Color.from_rgb(0xeab308, 0.30)
+            pill: ui.Color.from_rgb(0x22c55e, 0.22), caret: rgb(0xfafafa)
+            number: rgb(0xa3d94a), currency: rgb(0x22d3ee), keyword: rgb(0xfb923c), variable: rgb(0xe879f9), unit: rgb(0x60a5fa)
+            normal: rgb(0xfafafa), insert: rgb(0x22c55e), visual: rgb(0xeab308)
+        }
+    } else {
+        Palette {
+            bg: rgb(0xffffff), surface: rgb(0xfafafa), border: rgb(0xe5e5e5), text: rgb(0x0a0a0a), muted: rgb(0x737373)
+            selection: ui.Color.from_rgb(0x3b82f6, 0.25), found: ui.Color.from_rgb(0xeab308, 0.35)
+            pill: ui.Color.from_rgb(0x16a34a, 0.18), caret: rgb(0x0a0a0a)
+            number: rgb(0x5a8a00), currency: rgb(0x0891b2), keyword: rgb(0xd9560b), variable: rgb(0xc026d3), unit: rgb(0x2563eb)
+            normal: rgb(0x171717), insert: rgb(0x16a34a), visual: rgb(0xb7790a)
+        }
+    }
+}
+
+pub fn Palette.token(p: Palette, k: engine.TokenKind) -> ui.Color {
+    match k {
+        .Number => p.number
+        .Currency => p.currency
+        .Operator => p.text
+        .Keyword => p.keyword
+        .Variable => p.variable
+        .Unit => p.unit
+        .Label | .Comment | .Header => p.muted
+    }
+}

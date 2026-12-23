@@ -1,0 +1,6 @@
+/// `cli`: `ez-calc FILE`, or pipe text in; `--reference` prints everything the engine supports.
+Package {
+    name: "cli"
+    entry: "cli.main"
+    deps: [Dep { name: "engine" }]
+}

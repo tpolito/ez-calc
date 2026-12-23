@@ -1,0 +1,115 @@
+/// Rewrites Soulver-style phrasing into expressions fend understands.
+namespace engine
+
+/// Compile a pattern while the program is built; a bad one stops the build.
+priv fn rx(pattern: str) -> regex.Matcher {
+    try { regex.Matcher.compile(pattern, regex.CompileOptions {})? } catch { regex.Refused { .. } => rx("(") }
+}
+
+/// `$18`, `€1,200.50`, `$25k`: fend misreads a symbol after an operator (`2 * $18`), so amounts
+/// become explicit `(18 USD)`.
+priv const CURRENCY: regex.Matcher = rx("([$$€£¥])\\s*(\\d[\\d,]*(?:\\.\\d+)?)\\s*([kKmM]|bn)?\\b")
+priv const TIMES_X: regex.Matcher = rx("(\\d)\\s+x\\s+([\\d$$€£¥(])")
+priv const PCT_OFF: regex.Matcher = rx("^\\s*(\\d+(?:\\.\\d+)?)\\s*%\\s+off\\s+(.+)$")
+priv const PCT_ON: regex.Matcher = rx("^\\s*(\\d+(?:\\.\\d+)?)\\s*%\\s+on\\s+(.+)$")
+priv const PCT_ADD: regex.Matcher = rx("([+-])\\s*(\\d+(?:\\.\\d+)?)\\s*%")
+priv const PCT_BARE: regex.Matcher = rx("(\\d+(?:\\.\\d+)?)\\s*%(\\s*of\\b)?")
+priv const ONLY_PCT: regex.Matcher = rx("^\\s*\\d+(?:\\.\\d+)?\\s*%\\s*$")
+priv const INCH: regex.Matcher = rx("(\\d\\s*)in(\\s*(?:$|[-+*/^)]|\\d|to\\b|as\\b))")
+priv const SUM: regex.Matcher = rx("\\b(?:sum|total)\\b")
+priv const PREV: regex.Matcher = rx("\\b(?:prev|ans)\\b")
+
+/// Whether the expression uses the running sum of its block.
+pub fn uses_sum(expr: str) -> bool { regex.is_match(SUM, expr) }
+
+priv fn group(c: regex.Captures, s: str, i: u64) -> str { c.text(s, i) ?? "" }
+
+/// `s` with every match of `m` replaced.
+priv fn replace_all(m: regex.Matcher, s: str, with: regex.Captures -> str from { with }) -> str {
+    if !regex.is_match(m, s) { return s.clone() }
+    let out: str = ""
+    let at: u64 = 0
+    for c in m.captures_all(s) {
+        if c.get(0) is .Some(span) {
+            out.push(s[at..span.lo])
+            out.push(with(c))
+            at = span.hi
+        }
+    }
+    out.push(s[at..])
+    out
+}
+
+/// `prev` is the variable of the previous result and `block` those of the current block's lines.
+/// References to lines (`line 3`) are left to the sheet.
+pub fn rewrite(expr: str, prev: Option<str>, block: Vec<str>) -> str {
+    let s = replace_all(CURRENCY, expr) { c =>
+        let code: str = match group(c, expr, 1) {
+            "€" => "EUR"
+            "£" => "GBP"
+            "¥" => "JPY"
+            _ => "USD"
+        }
+        let scale: str = match group(c, expr, 3) {
+            "k" | "K" => " * 1000"
+            "m" | "M" => " * 1000000"
+            "bn" => " * 1000000000"
+            _ => ""
+        }
+        "(${group(c, expr, 2).replace(",", "")}$scale $code)"
+    }
+    let times = replace_all(TIMES_X, s) { c => "${group(c, s, 1)} * ${group(c, s, 2)}" }
+    let sums = percent_add(discount(times))
+    // A remaining "N%" means N/100, except in "N% of X", which fend knows, and alone on a line.
+    let shares = if sums.contains("%") && !regex.is_match(ONLY_PCT, sums) {
+        replace_all(PCT_BARE, sums) { c =>
+            if c.get(2) is .Some(_) { group(c, sums, 0) } else { "(${group(c, sums, 1)}/100)" }
+        }
+    } else { sums.clone() }
+    let inches = replace_all(INCH, shares) { c => "${group(c, shares, 1)}inch${group(c, shares, 2)}" }
+    let totals = replace_all(SUM, inches) { _ => if block.is_empty() { "0" } else { "(${std.text.join(block, " + ")})" } }
+    match prev {
+        .Some(p) => replace_all(PREV, totals) { _ => p.clone() }
+        .None => totals
+    }
+}
+
+/// "20% off $50" and "20% on $50".
+priv fn discount(s: str) -> str {
+    if PCT_OFF.captures(s) is .Some(c) { return "(${group(c, s, 2)}) * (1 - ${group(c, s, 1)}/100)" }
+    if PCT_ON.captures(s) is .Some(c) { return "(${group(c, s, 2)}) * (1 + ${group(c, s, 1)}/100)" }
+    s.clone()
+}
+
+/// `A + 10%` becomes `(A) * (1 + 10/100)`, outside parentheses and only when the percentage ends
+/// the expression or another `+`/`-` follows.
+priv fn percent_add(move s: str) -> str {
+    let from: u64 = 0
+    loop {
+        let .Some(c) = PCT_ADD.captures_at(s, from) else { break }
+        let .Some(span) = c.get(0) else { break }
+        let left = s[..span.lo].trim()
+        let after = s[span.hi..].trim_start()
+        let last = after.is_empty() || after.starts_with("+") || after.starts_with("-")
+        if !last || left.is_empty() || paren_depth(s, span.lo) != 0 {
+            from = span.hi
+            continue
+        }
+        let next = "($left) * (1 ${group(c, s, 1)} ${group(c, s, 2)}/100)"
+        from = next.len()
+        next.push(s[span.hi..])
+        s = move next
+        continue
+    }
+    s
+}
+
+priv fn paren_depth(s: str, end: u64) -> i64 {
+    let depth: i64 = 0
+    let b: [u8] = s
+    for i in 0..end {
+        if b[i] == '(' { depth += 1 }
+        if b[i] == ')' { depth -= 1 }
+    }
+    depth
+}

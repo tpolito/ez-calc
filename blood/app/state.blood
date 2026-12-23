@@ -1,0 +1,443 @@
+/// What the window shows and how input changes it. No I/O: `main` carries out what `todo` asks for.
+namespace app
+
+@derive(Copy, Eq, Show)
+pub enum Dialog { None, Settings, Reference }
+
+/// Sizes the drawing code measured, sent along with input so that both agree on positions.
+@derive(Copy, Eq)
+pub struct Metrics {
+    /// Width of one column.
+    pub cell: f32
+    pub w: f32
+    pub h: f32
+}
+
+@derive(Eq)
+pub enum Msg {
+    Input { e: ui.InputEvent, m: Metrics }
+    Resized { w: f32, h: f32 }
+    /// The typing pause after revision `rev` is over.
+    SaveDue(u64)
+    Open(Dialog)
+    CloseDialog
+    PickAppearance(u64)
+    ToggleLineNumbers
+    ToggleVim
+    FontSize(f64)
+    FontFamily(str)
+    Paste(str)
+    Quit
+}
+
+/// Work for `main`, which holds the clipboard and the disk.
+pub struct Todo {
+    pub copy: Option<str> = Option<str>.None
+    pub paste: bool = false
+    pub save_text: bool = false
+    pub save_settings: bool = false
+    pub font: bool = false
+}
+
+pub struct State {
+    pub ed: pad.Editor
+    pub vim: pad.Vim
+    pub sheet: engine.Sheet
+    pub outputs: Vec<engine.LineOutput> = []
+    pub settings: Settings
+    /// Whether the system prefers dark, for `Appearance.System`.
+    pub system_dark: bool
+    pub dialog: Dialog = Dialog.None
+    /// The open search bar's text.
+    pub search: Option<str> = Option<str>.None
+    /// What `n` and `N` look for.
+    pub last_search: str = ""
+    /// Input method text not committed yet.
+    pub composing: str = ""
+    /// Points scrolled down.
+    pub scroll: f32 = 0.0
+    pub dragging: bool = false
+    pub focused: bool = true
+    pub m: Metrics
+    /// Counts text changes; `saved` is the last one written.
+    pub rev: u64 = 0
+    pub saved: u64 = 0
+    pub todo: Todo = Todo {}
+}
+
+pub const FOOTER: f32 = 30.0
+pub const PILL_GAP: f32 = 14.0
+pub const PILL_PAD: f32 = 8.0
+pub const EDITOR: str = "editor"
+
+pub fn State.new(text: str, move settings: Settings, system_dark: bool) -> State {
+    let cell = settings.font_size.to_f32() * 0.6
+    let s = State {
+        ed: pad.Editor.with_text(text.clone())
+        vim: pad.Vim.new()
+        sheet: engine.Sheet.new()
+        settings
+        system_dark
+        m: Metrics { cell, w: 760.0, h: 520.0 }
+    }
+    s.outputs = s.sheet.evaluate(text)
+    s.fit()
+    s
+}
+
+pub fn State.dark(s: State) -> bool {
+    match s.settings.appearance {
+        .System => s.system_dark
+        .Light => false
+        .Dark => true
+    }
+}
+
+pub fn State.line_height(s: State) -> f32 { std.f32.round(s.settings.font_size.to_f32() * 1.5) }
+
+/// Left edge of the text.
+pub fn State.gutter(s: State, cell: f32) -> f32 {
+    if !s.settings.line_numbers { return 12.0 }
+    let digits = std.num.max(std.text.decimal_len(s.ed.layout.line_count()), 2)
+    (digits.to_f32() + 2.0) * cell + 4.0
+}
+
+pub fn State.cols(s: State, m: Metrics) -> u64 {
+    std.num.max(((m.w - s.gutter(m.cell) - 12.0) / m.cell).to_i64(), 10).to_u64()
+}
+
+pub fn State.text_height(s: State, m: Metrics) -> f32 { std.f32.max(m.h - FOOTER, s.line_height()) }
+
+/// Wrap to the window and keep the scroll position in range.
+priv fn State.fit(mut s: State) {
+    s.ed.wrap(s.cols(s.m))
+    let content = (s.ed.layout.row_count().to_f32() + 0.5) * s.line_height() + 8.0
+    s.scroll = std.f32.max(std.f32.min(s.scroll, content - s.text_height(s.m)), 0.0)
+}
+
+/// Scroll just enough to show the caret.
+priv fn State.reveal(mut s: State) {
+    let row = s.ed.layout.cell(s.ed.text, s.block_caret()).row.to_f32()
+    let line = s.line_height()
+    let bottom = (row + 1.0) * line + 16.0 - s.text_height(s.m)
+    if row * line < s.scroll { s.scroll = row * line }
+    if bottom > s.scroll { s.scroll = bottom }
+    s.fit()
+}
+
+/// Where the caret is drawn: in vim's visual modes, on the head of the selection.
+pub fn State.block_caret(s: State) -> u64 {
+    if s.settings.vim_mode { s.vim.visual_head() ?? s.ed.caret } else { s.ed.caret }
+}
+
+@derive(Copy)
+pub struct Pill {
+    pub line: u64
+    pub at: ui.Rect
+}
+
+/// Where the result of a line goes: after its text, pinned to the right edge when that's full.
+pub fn State.pill(s: State, line: u64, m: Metrics) -> Option<Pill> {
+    if line >= s.outputs.len() { return .None }
+    let .Some(label) = s.outputs[line].result else { return .None }
+    let range = s.ed.layout.line_range(s.ed.text, line)
+    let end = range.from + pad.piece(s.ed.text, range.from, range.to).trim_end().len()
+    let at = s.ed.layout.cell(s.ed.text, end)
+    let w = pad.text_cols(label, 0, label.len()).to_f32() * m.cell + 2.0 * PILL_PAD
+    let x = std.f32.min(s.gutter(m.cell) + at.col.to_f32() * m.cell + PILL_GAP, m.w - w - PILL_GAP)
+    let line_h = s.line_height()
+    .Some(Pill { line, at: ui.Rect { x, y: at.row.to_f32() * line_h - s.scroll + 6.0, w, h: line_h - 4.0 } })
+}
+
+/// The text changed: evaluate, and save after a pause.
+priv fn State.changed(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.outputs = s.sheet.evaluate(s.ed.text)
+    s.rev += 1
+    cmds.after(std.time.millis(400), .SaveDue(s.rev))
+}
+
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Input { e, m } => {
+            s.m = m
+            s.fit()
+            let edits = s.ed.edits
+            s.on_input(e)
+            if s.ed.edits != edits {
+                s.changed(mut cmds)
+                s.fit()
+            }
+        }
+        .Resized { w, h } => {
+            s.m = Metrics { cell: s.m.cell, w, h }
+            s.fit()
+        }
+        .SaveDue(rev) => if rev == s.rev && s.saved != s.rev { s.todo.save_text = true }
+        .Open(d) => {
+            // Dialogs never stack; asking again closes the open one.
+            let next: Dialog = if s.dialog == d { .None } else if s.dialog is .None { d } else { s.dialog }
+            s.dialog = next
+            if next is .None { cmds.focus(editor_id()) }
+        }
+        .CloseDialog => {
+            s.dialog = .None
+            cmds.focus(editor_id())
+        }
+        .PickAppearance(i) => {
+            s.settings.appearance = if i == 1 { .Light } else if i == 2 { .Dark } else { .System }
+            s.todo.save_settings = true
+        }
+        .ToggleLineNumbers => {
+            s.settings.line_numbers = !s.settings.line_numbers
+            s.todo.save_settings = true
+            s.fit()
+        }
+        .ToggleVim => {
+            s.settings.vim_mode = !s.settings.vim_mode
+            s.vim = pad.Vim.new()
+            if s.settings.vim_mode { s.ed.move_to(pad.clamp_normal(s.ed.text, s.ed.caret), false) }
+            s.todo.save_settings = true
+        }
+        .FontSize(step) => {
+            let old = s.settings.font_size
+            s.settings.font_size = std.f64.clamp(old + step, MIN_FONT, MAX_FONT)
+            s.m.cell = s.m.cell * (s.settings.font_size / old).to_f32()
+            s.todo.save_settings = true
+            s.fit()
+        }
+        .FontFamily(name) => {
+            s.settings.font_family = if name.trim().is_empty() { .None } else { .Some(name.clone()) }
+            s.todo.save_settings = true
+            s.todo.font = true
+        }
+        .Paste(text) => {
+            s.ed.type_text(text.replace("\r\n", "\n"))
+            s.changed(mut cmds)
+            s.reveal()
+        }
+        .Quit => cmds.quit()
+    }
+}
+
+pub fn editor_id() -> ui.Id { ui.key("root").child(EDITOR) }
+
+// ---- input ----
+
+priv fn is_shortcut(c: u32, vim: bool) -> bool {
+    c == 'a' || c == 'c' || c == 'x' || c == 'v' || c == 'z' || c == 'y' || c == 'f' || (vim && (c == 'r' || c == '['))
+}
+
+/// Whether the editor handles an event; anything else goes on to shortcuts and buttons.
+pub fn wants(s: State, e: ui.InputEvent) -> bool {
+    if !(s.dialog is .None) { return false }
+    match e.kind {
+        .Down { button, .. } => button is .Left
+        .Up { .. } | .Cancel | .Wheel { .. } | .Composing { .. } | .Focus | .Blur => true
+        .Move => s.dragging
+        .Text { text } => !text.is_empty() && text.byte(0) >= 32 && text.byte(0) != 127
+        .Key { key, .. } => match key {
+            .Char { ch } => e.mods.cmd && !e.mods.opt && is_shortcut(ch, s.settings.vim_mode)
+            .Escape => s.search is .Some(_) || s.settings.vim_mode
+            .Space | .F { .. } | .Hotkey { .. } => false
+            _ => true
+        }
+        _ => false
+    }
+}
+
+priv fn State.on_input(mut s: State, e: ui.InputEvent) {
+    match e.kind {
+        .Down { clicks, .. } => s.press(e.x, e.y, clicks, e.mods.shift)
+        .Move => {
+            s.ed.move_to(s.offset_at(e.x, e.y), true)
+            s.reveal()
+        }
+        .Up { .. } | .Cancel => s.dragging = false
+        .Wheel { dy, precise, .. } => {
+            s.scroll += if precise { dy } else { dy * 3.0 * s.line_height() }
+            s.fit()
+        }
+        .Composing { text, .. } => s.composing = text.clone()
+        .Text { text } => {
+            s.composing = ""
+            s.on_text(text)
+        }
+        .Key { key, .. } => s.on_key(key, e.mods)
+        .Focus => s.focused = true
+        .Blur => {
+            s.focused = false
+            s.dragging = false
+        }
+        _ => {}
+    }
+}
+
+priv fn State.offset_at(s: State, x: f32, y: f32) -> u64 {
+    let row = std.f32.max((y + s.scroll - 4.0) / s.line_height(), 0.0).to_u64()
+    let col = std.f32.max((x - s.gutter(s.m.cell)) / s.m.cell, 0.0).to_u64()
+    s.ed.layout.offset(s.ed.text, pad.Cell { row, col })
+}
+
+priv fn State.press(mut s: State, x: f32, y: f32, clicks: u32, extend: bool) {
+    // A click on a result copies it.
+    let row = std.f32.max((y + s.scroll - 4.0) / s.line_height(), 0.0).to_u64()
+    if row < s.ed.layout.row_count() {
+        if s.pill(s.ed.layout.line_of_row(row), s.m) is .Some(p) {
+            if x >= p.at.x && x < p.at.x + p.at.w && y >= p.at.y && y < p.at.y + p.at.h {
+                s.todo.copy = s.outputs[p.line].result.clone()
+                return
+            }
+        }
+    }
+    let p = s.offset_at(x, y)
+    if s.vim.mode.is_visual() { s.vim.reset() }
+    match clicks {
+        2 => s.ed.select_word(p)
+        3 => s.ed.select_line(p)
+        _ => {
+            s.ed.move_to(p, extend)
+            s.dragging = true
+        }
+    }
+}
+
+priv fn State.on_text(mut s: State, text: str) {
+    if s.search is .Some(q) {
+        let query = "$q$text"
+        s.search = .Some(query.clone())
+        let _ = s.ed.search_from(query, s.ed.selection().from)
+        s.reveal()
+        return
+    }
+    if s.settings.vim_mode && !(s.vim.mode is .Insert) {
+        let p: u64 = 0
+        while p < text.len() {
+            s.vim_key(.Char(pad.char_at(text, p)))
+            p = pad.next_char(text, p)
+        }
+        return
+    }
+    s.ed.type_text(text)
+    s.reveal()
+}
+
+priv fn State.on_key(mut s: State, key: ui.KeyIn, mods: ui.Mods) {
+    if s.search is .Some(q) {
+        if s.search_key(q.clone(), key, mods) { return }
+    }
+    if s.settings.vim_mode && s.vim_takes(key, mods) { return }
+    let extend = mods.shift
+    let word = mods.cmd || mods.opt
+    let page = std.num.max((s.text_height(s.m) / s.line_height()).to_u64(), 2) - 1
+    match key {
+        .Char { ch } => {
+            match ch {
+                'a' => s.ed.select(pad.Range { from: 0, to: s.ed.text.len() }, false)
+                'c' | 'x' => {
+                    if s.ed.has_selection() { s.todo.copy = .Some(s.ed.selected()) }
+                    if ch == 'x' && s.ed.has_selection() { s.ed.delete(.Right) }
+                }
+                'v' => s.todo.paste = true
+                'z' => { let _ = if mods.shift { s.ed.redo_last() } else { s.ed.undo_last() } }
+                'y' => { let _ = s.ed.redo_last() }
+                'f' => s.search = .Some(if s.ed.has_selection() { s.ed.selected() } else { s.last_search.clone() })
+                _ => {}
+            }
+            if ch == 'a' || ch == 'c' { return }
+        }
+        .Enter => s.ed.type_text("\n")
+        .Tab => s.ed.type_text("    ")
+        .Backspace => s.ed.delete(if word { .WordLeft } else { .Left })
+        .Delete => s.ed.delete(if word { .WordRight } else { .Right })
+        .Left => s.ed.step(if word { .WordLeft } else { .Left }, extend)
+        .Right => s.ed.step(if word { .WordRight } else { .Right }, extend)
+        .Up => s.ed.step(.Up(1), extend)
+        .Down => s.ed.step(.Down(1), extend)
+        .PageUp => s.ed.step(.Up(page), extend)
+        .PageDown => s.ed.step(.Down(page), extend)
+        .Home => s.ed.step(if mods.cmd { .Start } else { .LineStart }, extend)
+        .End => s.ed.step(if mods.cmd { .End } else { .LineEnd }, extend)
+        _ => {}
+    }
+    s.reveal()
+}
+
+/// Keys of the search bar. `false`: not one of them.
+priv fn State.search_key(mut s: State, query: str, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    match key {
+        .Escape => {
+            s.last_search = query.clone()
+            s.search = .None
+        }
+        .Enter => {
+            s.last_search = query.clone()
+            let _ = s.ed.search(query, mods.shift)
+            // In vim, Enter goes back to the text; `n` continues.
+            if s.settings.vim_mode {
+                s.search = .None
+                s.ed.move_to(s.ed.selection().from, false)
+            }
+        }
+        .Backspace => s.search = .Some(pad.piece(query, 0, pad.prev_char(query, query.len())))
+        .Char { ch } => if ch == 'f' { s.search = .None } else { return false }
+        _ => return false
+    }
+    s.reveal()
+    true
+}
+
+/// Give a key to vim. `false`: it isn't a vim key in this mode.
+priv fn State.vim_takes(mut s: State, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if mods.cmd {
+        let .Char { ch } = key else { return false }
+        if ch != 'r' && ch != '[' { return false }
+        s.vim_key(if ch == 'r' { .CtrlR } else { .Esc })
+        return true
+    }
+    if key is .Escape {
+        s.vim_key(.Esc)
+        return true
+    }
+    if s.vim.mode is .Insert { return false }
+    let c: u32 = match key {
+        .Enter => '\n'
+        .Backspace | .Left => 'h'
+        .Right => 'l'
+        .Up => 'k'
+        .Down => 'j'
+        .Delete => 'x'
+        .Home => '0'
+        .End => '$'
+        // Tab has no meaning here and must not edit.
+        .Tab => '\t'
+        _ => return false
+    }
+    s.vim_key(.Char(c))
+    true
+}
+
+priv fn State.vim_key(mut s: State, key: pad.Key) {
+    let at = if s.vim.mode is .Normal && s.ed.has_selection() { s.ed.selection().from } else { s.ed.caret }
+    let o = s.vim.handle(key, s.ed.text, at)
+    if !o.consumed { return }
+    if o.edit is .Some(e) { s.ed.replace(e.at, e.text) }
+    s.ed.select(o.selection, o.reversed)
+    if o.command is .Some(c) {
+        match c {
+            .Undo(n) => {
+                for _ in 0..n { if !s.ed.undo_last() { break } }
+                s.ed.move_to(pad.clamp_normal(s.ed.text, s.ed.selection().from), false)
+            }
+            .Redo(n) => {
+                for _ in 0..n { if !s.ed.redo_last() { break } }
+                s.ed.move_to(pad.clamp_normal(s.ed.text, s.ed.selection().from), false)
+            }
+            .Search => s.search = .Some("")
+            .SearchNext(n) | .SearchPrev(n) => {
+                for _ in 0..n { let _ = s.ed.search(s.last_search, c is .SearchPrev(_)) }
+                s.ed.move_to(pad.clamp_normal(s.ed.text, s.ed.selection().from), false)
+            }
+        }
+    }
+    s.reveal()
+}

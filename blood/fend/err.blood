@@ -1,0 +1,34 @@
+namespace fend
+
+/// Why an evaluation failed. Only the cases somebody branches on have a variant of their own.
+@derive(Eq, Show)
+pub enum Err {
+    /// The deadline passed.
+    Interrupted
+    UnknownIdent(str)
+    Msg(str)
+}
+
+pub fn Err.text(e: Err) -> str {
+    match e {
+        .Interrupted => "interrupted"
+        .UnknownIdent(name) => "unknown identifier '$name'"
+        .Msg(s) => s.clone()
+    }
+}
+
+/// Deadlines are `std.perf.now_ns()` times.
+pub const NEVER: u64 = std.u64.MAX
+
+@inline
+priv fn check(deadline: u64) fails { Err } {
+    if deadline != NEVER && std.perf.now_ns() > deadline { fail .Interrupted }
+}
+
+priv fn out_of_range(value: str, range: str) -> Err { .Msg("$value must lie in the interval $range") }
+
+/// A value and whether it is exact.
+pub struct Exact<T> {
+    pub value: T
+    pub exact: bool
+}

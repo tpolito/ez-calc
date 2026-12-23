@@ -1,0 +1,13 @@
+/// `app`: the desktop app, a pad with every result painted inline after its line.
+/// Built by `scripts/build-blood-app.sh`, not from `workspace.blood`; the script says why.
+Package {
+    name: "app"
+    entry: "app.main"
+    deps: [
+        Dep { name: "engine" }
+        Dep { name: "pad" }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+        Dep { name: "ui.tokens" }
+    ]
+}
